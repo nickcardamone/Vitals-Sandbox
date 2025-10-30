@@ -175,7 +175,7 @@ source('VS-0.6.0-Partition+Analytical+Datasets.r')
 ### Step 4: Run analysis scripts
 
 ```r
-source('VS-1.8.0-Analyses+for+10-28-2025.R')
+source('VS-1.8.0-Analyses.R')
 ```
 
 ## Methodology Notes
@@ -211,24 +211,6 @@ Analysis scripts create the following outputs:
 - `rdplots*/`: RDD diagnostic plots
 - `batch_*/`: Model results (CSV format)
 
-## De-identification Notes
-
-This code has been de-identified for public release:
-- Patient identifiers removed
-- Specific facility identifiers removed  
-- Database connection strings generalized
-- Personal file paths removed
-- Specific dates generalized
-
-## Citation
-
-If you use this code, please cite:
-
-[Publication details to be added]
-
-## License
-
-[License information to be added]
 
 ## Contact
 
@@ -245,3 +227,4 @@ This research was conducted using VA data. The views expressed are those of the 
   - De-identified code
   - Comprehensive documentation
   - Reproducible analysis pipeline
+
