@@ -120,7 +120,7 @@ This analysis requires access to:
 # Database connectivity
 library(DBI)
 library(dbplyr)
-library(VINCI)
+library(VINCI) # only available on VINCI
 
 # Data manipulation
 library(dplyr)
@@ -227,4 +227,5 @@ This research was conducted using VA data. The views expressed are those of the 
   - De-identified code
   - Comprehensive documentation
   - Reproducible analysis pipeline
+
 
