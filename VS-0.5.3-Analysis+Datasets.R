@@ -1,67 +1,67 @@
 ## Vitals Sandbox
-## 0.5 Analysis Datasets
-## Version 5.3
-## Last updated: October 2025
+## 0.5 Analysis datasets
+## Version 5.1: Loading and joining new data
+## Nick Cardamone
+## Date: 5/1/2025
+## Last updated: 6/27/2025
 
 ## Objective: Join all datasets together and create vital-specific datasets.
 
-library(DBI)
-library(dbplyr)
-library(dplyr)
-library(data.table)
-library(matrixStats)
-library(stringr)
-library(arrow)
-library(VINCI)
-library(tidyverse)
-library(lubridate)
-library(janitor)
-library(readxl)
-library(openxlsx)
-library(future)
+library(DBI) # Working with data in databases
+library(dbplyr) # Working with data in databases
+library(dplyr) # manipulate data
+library(data.table) # working with big data
+library(matrixStats) # functions that apply to rows and columns of matrices (fast)
+library(stringr) # string var manipulation
+library(arrow) # parquet files 
+library(VINCI) # helper for accessing VINCI servers / databases
+library(tidyverse) # helper functions
+library(lubridate) # date/time variables
+library(janitor) # data cleaning
+library(readxl) # read excel files
+library(openxlsx) # read excel files
+library(future) # parallelization
 library(knitr)
 
 '%!in%' <- function(x,y)!('%in%'(x,y))
 
-# Connect to databases (MODIFY THESE CONNECTIONS)
-con_vinci <- VINCI_DB(database = '[YOUR_VINCI_DATABASE]')
+
+# Connect to databases (adjust as needed)
+con_vinci <- VINCI_DB(database = 'ORD_Schwartz_202412057D')
 con_cdw <- VINCI_DB(database = 'CDWWork')
 
-# Set working directory (MODIFY THIS PATH)
-# setwd("[YOUR_PROJECT_DIRECTORY]")
+#table_names <- tibble(name = dbListTables(con_vinci))
 
-# Open parquet files from previous preprocessing steps
+# Set working directory
+setwd("P:/ORD_Schwartz_202412057D/nick/Vitals Sandbox/R/Vitals-Sandbox/")
 
-# Demographics and visit information
+# Open parquets #
 ed_visits <- open_dataset("parquet/ed_visits_vitals.parquet") %>% 
-  transmute(EDISLogSID = as.character(EDISLogSID),
-            PatientSID,
-            Sta3n,
-            Age,
-            Disposition,
-            admit,
-            died,
-            DeathDate,
-            PatientArrivalDateTime,
-            Gender,
-            RaceEth,
-            PatientVisitReason,
-            AssignedProviderSID,
-            no_provider = if_else(AssignedProviderSID == -1 | is.na(AssignedProviderSID), 1, 0),
-            Acuity)
+  transmute(EDISLogSID = as.character(EDISLogSID)
+            ,PatientSID
+            ,Sta3n
+            ,Age
+            ,Disposition
+            ,admit
+            ,died
+            ,DeathDate
+            ,PatientArrivalDateTime
+            ,Gender
+            ,RaceEth
+            ,PatientVisitReason
+            ,AssignedProviderSID
+            ,no_provider = if_else(AssignedProviderSID == -1 | is.na(AssignedProviderSID), 1, 0)
+            ,Acuity) # Demographics
 
-# Vital signs
 ed_visits_filtered <- open_dataset("parquet/ed_visits_filtered.parquet") %>% 
-  transmute(EDISLogSID = as.character(EDISLogSID),
-            TEMPERATURE,
-            PULSE,
-            SYSBP,
-            O2 = `PULSE OXIMETRY`)
+  transmute( EDISLogSID = as.character(EDISLogSID)
+             ,TEMPERATURE
+             ,PULSE
+             ,SYSBP
+             ,O2 = `PULSE OXIMETRY`)
 
-# Provider information
 ed_prov_info <- open_dataset('parquet/ed_prov_info.parquet') %>% 
-  transmute(EDISLogSID = as.character(EDISLogSID), 
-            allo_osto_physician, 
+  transmute(EDISLogSID = as.character(EDISLogSID), allo_osto_physician, 
             emergency_med, 
             internal_med,
             hospitalist,
@@ -69,59 +69,71 @@ ed_prov_info <- open_dataset('parquet/ed_prov_info.parquet') %>%
             gen_practice,
             classification,
             physician, 
-            nonphysician)
+            nonphysician) # provider information
 
-# Inpatient stay information
 inpat_admits_ptf_slim <- open_dataset('parquet/inpat_current_filt_arrange.parquet') %>% 
   transmute(EDISLogSID = as.character(EDISLogSID), 
             discharge_24 = as.numeric(inpat_days < 1),
             discharge_36 = as.numeric(inpat_days < 1.5),
-            discharge_48 = as.numeric(inpat_days < 2))
+            discharge_48 = as.numeric(inpat_days < 2)) #inpatient stay
 
-# Comorbidity scores
-dx <- open_dataset('parquet/dx2.parquet') %>% 
-  transmute(EDISLogSID = as.character(EDISLogSID), comorb_sum)
+dx <- open_dataset('parquet/dx2.parquet') %>% transmute(EDISLogSID = as.character(EDISLogSID), comorb_sum) #comorbidity
+orders <- open_dataset('parquet/orders_new.parquet') %>% transmute(EDISLogSID = as.character(EDISLogSID), count_L, count_M, count_R) #orders
+inpat_los <- open_dataset('parquet/inpat_los.parquet') %>% transmute(EDISLogSID = as.character(EDISLogSID), visits, days_inpatient) # inpatient length of stay
 
-# Orders (medications, labs, radiology)
-orders <- open_dataset('parquet/orders_new.parquet') %>% 
-  transmute(EDISLogSID = as.character(EDISLogSID), count_L, count_M, count_R)
 
-# Inpatient length of stay in prior year
-inpat_los <- open_dataset('parquet/inpat_los.parquet') %>% 
-  transmute(EDISLogSID = as.character(EDISLogSID), visits, days_inpatient)
-
-# Join all datasets
 analysis_data <- ed_visits %>%
-  left_join(orders, by = "EDISLogSID") %>%
+  left_join(orders, by = "EDISLogSID") %>%  # Join orders data
   left_join(ed_visits_filtered, by = "EDISLogSID") %>% 
-  left_join(ed_prov_info, by = "EDISLogSID") %>%
-  left_join(inpat_admits_ptf_slim, by = "EDISLogSID") %>%
-  left_join(dx, by = "EDISLogSID") %>%
-  left_join(inpat_los, by = "EDISLogSID") %>%
+  left_join(ed_prov_info, by = "EDISLogSID") %>% # Join visit-specific provider data
+  left_join(inpat_admits_ptf_slim, by = "EDISLogSID") %>%  # Join inpatient stay data 
+  left_join(dx, by = "EDISLogSID") %>%  # Join dx data
+  left_join(inpat_los, by = "EDISLogSID") %>%  # Join inpatient length of stay in previous year data
   write_parquet("parquet/analysis_dataset.parquet")
 
-# Apply exclusion criteria
+# All exclusions:
+
 analysis_data <- open_dataset("parquet/analysis_dataset.parquet") 
 
-# Exclusion 1: Age between 20 and 99 years
+analysis_data %>% select(EDISLogSID) %>% collect() %>% nrow()
+
+
+
+analysis_data %>% select(count_M) %>% collect() %>% table()
+analysis_data %>% select(count_L) %>% collect() %>% table()
+analysis_data %>% select(count_R) %>% collect() %>% table()
+
+# 29,212,469 visits
+
+# Exclusion 1. Exclude those below 20 and above 99 years of age, exclude AMA, eloped, left, or error
 analysis_data <- analysis_data %>% filter(between(Age, 20, 99))
+analysis_data %>% select(EDISLogSID) %>% collect() %>% nrow()
 
-# Exclusion 2: Did not die in ED
-analysis_data <- analysis_data %>% filter(died == 0)
+# 29,143,206 visits
 
-# Exclusion 3: Seen by eligible provider (physician or non-physician provider)
-analysis_data <- analysis_data %>% filter(physician == 1 | nonphysician == 1)
+# Exclusion 2. those who died in the ED, and those seen in a non-major ED. 
+analysis_data <- analysis_data %>% filter(died == 0) # must not have died in ED 
+analysis_data %>% select(EDISLogSID) %>% collect() %>% nrow()
 
-# Exclusion 4: Exclude specific facility types (non-major EDs)
-# REDACTED: Specific Sta3n values removed for de-identification
-analysis_data <- analysis_data %>% collect() %>% 
-  filter(Sta3n %!in% c('[REDACTED_FACILITY_LIST]'))
+# 28,974,912 visits
 
-# Exclusion 5: Exclude certain ED dispositions (AMA, left, error)
-analysis_data <- analysis_data %>% 
-  filter(!str_detect(Disposition, regex("ama|elope|left|error", ignore_case = TRUE)))
+# Exclusion 3. Exclude those seen by no provider or ineligible provider (e.g. rn), 
+analysis_data <- analysis_data %>% filter(physician == 1 | nonphysician == 1) # must be a physician or non-physician provider
+analysis_data %>% select(EDISLogSID) %>% collect() %>% nrow()
 
-# Create final filtered analysis dataset with derived variables
+# 27,484,133 visits
+
+# Exclusion 4. Exclude those seen in a non-major ED. 
+analysis_data <- analysis_data %>% collect() %>% filter(Sta3n %!in% c('442', '502', '503', '515', '518', '542', '550', '562', '585', '608', '620', '631', '649', '653', '655', '656', '666', '668', '676'))
+
+# 26,851,977 visits
+
+# Exclusion 5. Exclude those with ED disposition of AMA, ELOPE, LEFT, ERROR
+
+analysis_data <- analysis_data %>% filter(!str_detect(Disposition, regex("ama|elope|left|error", ignore_case = TRUE)))
+
+# 26,365,679 visits
+
 analysis_data_filtered <- analysis_data %>% 
   transmute(
     EDISLogSID,
@@ -161,3 +173,7 @@ analysis_data_filtered <- analysis_data %>%
   )
 
 write_parquet(analysis_data_filtered, "parquet/analysis_dataset_filtered.parquet")
+
+
+
+

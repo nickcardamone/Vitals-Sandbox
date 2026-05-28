@@ -1,7 +1,9 @@
 ## Vitals Sandbox
 ## 0.0 Source Cohort and Vitals Data
 ## Version 0.0.1. Add low pulse and fix vitals table
-## Last updated: October 2025
+## Nick Cardamone
+## Date: 5/15/2025
+## Last updated: 7/18/2025
 
 ## Objective: This code extracts demographics, ED visit details, disposition, and vital signs.
 
@@ -18,17 +20,18 @@ library(tidyverse)
 
 '%!in%' <- function(x,y)!('%in%'(x,y))
 
-# Set working directory (MODIFY THIS PATH)
-setwd('[YOUR_PROJECT_DIRECTORY]')
+setwd('P:\\ORD_Schwartz_202412057D\\nick\\Vitals Sandbox\\R\\Vitals-Sandbox')
 
-# Connect to databases (MODIFY THESE CONNECTIONS)
-con_vinci <- VINCI_DB(database = '[YOUR_VINCI_DATABASE]')
+# Connect to databases (adjust as needed)
+con_vinci <- VINCI_DB(database = 'ORD_Schwartz_202412057D')
 con_cdw <- VINCI_DB(database = 'CDWWork')
+
+#table_names <- tibble(name = dbListTables(con_vinci))
 
 # 1. Patient Crosswalk
 # PatientSID ED Visit -> PatientICN of this person from the CohortCrosswalk Table
-# PatientICN -> all PatientSIDs associated with this individual
-# Look up PatientSIDs in the Inpatient.Inpatient -> Inpatient.InpatientDiagnosis associated the inpatient visit. 
+# PatientICN -> all PatientSIDs assocaited with this individual
+# Look up PatientSIDs in the Inpatient.Inpatient -> Inpatient.InpatientDiagnosis assocaited the inpatient visit. 
 
 cw <- tbl(con_vinci, in_schema('Src', 'CohortCrosswalk')) %>%
   select(PatientSID, Sta3n, PatientICN, ScrSSN) %>% 
@@ -60,19 +63,24 @@ cw_sid <- cw %>% select(PatientICN, PatientSID, Sta3n)
 cw_icn <- cw %>% select(PatientICN) %>% distinct()
 cw_scrssn <- cw %>% select(PatientICN, SCRSSN)
 
-# Save crosswalk files
 cw %>% select(PatientICN, PatientSID, Sta3n) %>% write_parquet("parquet/cw_sid.parquet")
 cw %>% select(PatientICN) %>% distinct() %>% write_parquet("parquet/cw_icn.parquet")
 cw %>% select(PatientICN, SCRSSN) %>% distinct() %>% write_parquet("parquet/cw_scrssn.parquet")
 
-# Write to database tables (MODIFY TABLE NAMES AS NEEDED)
-DBI::dbWriteTable(con_vinci, SQL("[YOUR_DATABASE].Dflt.cw_sid"), cw_sid)
-DBI::dbWriteTable(con_vinci, SQL("[YOUR_DATABASE].Dflt.cw_icn"), cw_icn)
-DBI::dbWriteTable(con_vinci, SQL("[YOUR_DATABASE].Dflt.cw_scrssn"), cw_scrssn)
 
-# Load relevant patient identifiers
+DBI::dbWriteTable(con_vinci, SQL("ORD_Schwartz_202412057D.Dflt.cw_sid"), cw_sid)
+DBI::dbWriteTable(con_vinci, SQL("ORD_Schwartz_202412057D.Dflt.cw_icn"), cw_icn)
+DBI::dbWriteTable(con_vinci, SQL("ORD_Schwartz_202412057D.Dflt.cw_scrssn"), cw_scrssn)
+
+
+# load relevant patientsids, patienticns, and scrssn
 cw_sid <- tbl(con_vinci, in_schema('Dflt', 'cw_sid'))
 cw_icn <- tbl(con_vinci, in_schema('Dflt', 'cw_icn'))
+#cw_scrssn <- tbl(con_vinci, in_schema('Dflt', 'cw_scrssn'))
+
+# load relevant patientsids, patienticns, and scrssn
+#cw_sid <- open_dataset("parquet/cw_sid.parquet") %>% collect()
+#cw_icn <- open_dataset("parquet/cw_icn.parquet")
 cw_scrssn <- open_dataset("parquet/cw_scrssn.parquet")
 
 edis <- tbl(con_vinci, in_schema('Src', 'EDIS_EDISLog')) %>% 
@@ -93,7 +101,7 @@ gender_tbl <- patients_tbl %>%
   group_by(PatientICN, Gender) %>%
   summarise(cnt = n(), .groups = "drop") %>% 
   collect() %>% 
-  arrange(PatientICN, desc(cnt), desc(Gender)) %>% # Arrange by person, by frequency of gender
+  arrange(PatientICN, desc(cnt), desc(Gender)) %>% #Arrange by person, by frequency of gender - if ties in freq, take M before F.
   distinct(PatientICN, .keep_all = TRUE)
 
 # 2.2 Modal BirthDate per PatientICN
@@ -101,16 +109,16 @@ birth_tbl <- patients_tbl %>%
   group_by(PatientICN, BirthDate) %>%
   summarise(cnt = n(), .groups = "drop") %>%
   collect() %>% 
-  arrange(PatientICN, desc(cnt), desc(BirthDate)) %>%
+  arrange(PatientICN, desc(cnt), desc(BirthDate)) %>% #Arrange by person, by frequency of date - if ties in freq, take later birth date.
   distinct(PatientICN, .keep_all = TRUE)
 
 # 2.3 Modal DeathDate per PatientICN
-death_tbl <- patients_tbl %>%
+death_tbl <- patients %>%
   group_by(PatientICN, DeathDate) %>%
-  summarise(cnt = n(), .groups = "drop") %>%
+  summarise(cnt = n(), .groups = "drop") %>% # Take count of unique DeathDates per PatientICN. Remove grouping variables after summarization is complete. 
   collect() %>% 
-  arrange(PatientICN, desc(cnt), desc(DeathDate)) %>%
-  distinct(PatientICN, .keep_all = TRUE)
+  arrange(PatientICN, desc(cnt), desc(DeathDate)) %>% #Arrange by person, by frequency of date - if ties in freq, take later death date.
+  distinct(PatientICN, .keep_all = TRUE) # Take distinct PatientICNs and keep all variables.
 
 # 2.4 Ethnicity
 ethnicity_tbl <- tbl(con_vinci, in_schema('Src', 'PatSub_PatientEthnicity')) %>% 
@@ -121,12 +129,13 @@ ethnicity_tbl <- tbl(con_vinci, in_schema('Src', 'PatSub_PatientEthnicity')) %>%
   group_by(PatientICN, Ethnicity) %>%
   summarise(cnt = n(), 
             self_identified = sum(CollectionMethod == "SELF IDENTIFICATION", na.rm = T), 
-            .groups = "drop") %>%
+            .groups = "drop") %>% # Take count of unique DeathDates per PatientICN. Remove grouping variables after summarization is complete. 
   collect() %>% 
-  arrange(PatientICN, desc(self_identified), desc(cnt), desc(Ethnicity)) %>%
-  distinct(PatientICN, .keep_all = TRUE)
+  arrange(PatientICN, desc(self_identified), desc(cnt), desc(Ethnicity)) %>% 
+  #Arrange by person, take highest count of self-identified ethnicity. If ties, take highest count of any ethnicity, if ties, take hispanic.
+  distinct(PatientICN, .keep_all = TRUE) # Take distinct PatientICNs and keep all variables.
 
-# 2.5 Race
+# 2.4 Race
 race_tbl <- tbl(con_vinci, in_schema('Src', 'PatSub_PatientRace')) %>% 
   transmute(PatientSID, 
             Race = if_else(Race %in% c("*Missing*", "DECLINED TO ANSWER", "UNKNOWN BY PATIENT"), "OTHER", Race),
@@ -137,17 +146,18 @@ race_tbl <- tbl(con_vinci, in_schema('Src', 'PatSub_PatientRace')) %>%
   group_by(PatientICN, Race) %>%
   summarise(cnt = n(), 
             self_identified = sum(CollectionMethod == "SELF IDENTIFICATION", na.rm = T), 
-            .groups = "drop") %>%
+            .groups = "drop") %>% # Take count of unique DeathDates per PatientICN. Remove grouping variables after summarization is complete. 
   collect() %>% 
-  arrange(PatientICN, desc(self_identified), desc(cnt), desc(Race)) %>%
-  distinct(PatientICN, .keep_all = TRUE)
+  arrange(PatientICN, desc(self_identified), desc(cnt), desc(Race)) %>% 
+  #Arrange by person, take highest count of self-identified race If ties, take highest count of any race, if ties, take White
+  distinct(PatientICN, .keep_all = TRUE) # Take distinct PatientICNs and keep all variables.
 
 # Supplement gender, birth date, and death date info with what's listed in the MVI
 mvi <- tbl(con_vinci, in_schema('Src', 'SVeteran_SMVIPerson')) %>% 
   select(MVIPersonICN, Gender, BirthDateTime, DeathDateTime) %>% 
-  inner_join(cw_icn, by = c("MVIPersonICN"="PatientICN")) %>%
+  inner_join(cw_icn, by = c("MVIPersonICN"="PatientICN")) %>% # Keeps records from the MVI that match PatientICNs in our cohort.
   mutate(PatientICN = MVIPersonICN,
-         Gender_MVI = Gender,
+         Gender_MVI = Gender, #rename variables to have source
          BirthDate_MVI = as.Date(BirthDateTime),
          DeathDate_MVI = as.Date(DeathDateTime)) %>% 
   select(PatientICN, Gender_MVI, BirthDate_MVI, DeathDate_MVI) %>% 
@@ -157,27 +167,28 @@ mvi <- tbl(con_vinci, in_schema('Src', 'SVeteran_SMVIPerson')) %>%
 vsm <- tbl(con_cdw, in_schema('VitalStatus', 'Master')) %>% 
   select(SCRSSN, CMS_RACE_Label) %>% 
   collect() %>% 
-  inner_join(cw_scrssn %>% collect(), by = "SCRSSN") %>%
+  inner_join(cw_scrssn %>% collect(), by = "SCRSSN") %>% # Keeps records from the MVI that match PatientICNs in our cohort.
   transmute(PatientICN,
             vsm_Race = CMS_RACE_Label,
             vsm_Race = if_else(vsm_Race == "UNKNOWN", "OTHER", vsm_Race),
             vsm_Race = if_else(vsm_Race == "NORTH AMERICAN NATIVE", "AMERICAN INDIAN OR ALASKA NATIVE", vsm_Race),
             vsm_Race = if_else(vsm_Race == "BLACK", "BLACK OR AFRICAN AMERICAN", vsm_Race)) %>% 
-  distinct()
+  distinct() # there are multiple SCRSSN per PatientICN so take distinct rows.
 
 # Join together all data sets onto the crosswalks (retains missing rows)
 all_pts <- 
   cw_icn %>% 
   collect() %>% 
-  left_join(gender_tbl, by = "PatientICN") %>%
-  left_join(birth_tbl, by = "PatientICN") %>%
-  left_join(death_tbl, by = "PatientICN") %>%
-  left_join(race_tbl, by = "PatientICN") %>%
-  left_join(ethnicity_tbl, by = "PatientICN") %>%
-  left_join(mvi, by = "PatientICN") %>%
-  left_join(vsm, by = "PatientICN")
+  left_join(gender_tbl, by = "PatientICN") %>% # Join gender table
+  left_join(birth_tbl, by = "PatientICN") %>% # Join birth date table
+  left_join(death_tbl, by = "PatientICN") %>%  # Join death table
+  left_join(race_tbl, by = "PatientICN") %>% # Join race table
+  left_join(ethnicity_tbl, by = "PatientICN") %>%  # Join ethnicity table
+  left_join(mvi, by = "PatientICN") %>% # Join MVI Person table
+  left_join(vsm, by = "PatientICN") #
 
 # Coalesce to keep MVI info. If NA, take the modal gender, birth date, and death date.
+# Coalesce to keep modal race info. If NA, take the VMS listed race.
 all_pts <-
   all_pts %>% transmute(
     PatientICN,
@@ -190,15 +201,23 @@ all_pts <-
     RaceEth = if_else(is.na(RaceEth), "OTHER", RaceEth),
   ) %>% write_parquet("parquet/allpts.parquet")
 
-all_pts <- open_dataset("parquet/allpts.parquet")
+all_pts <- open_dataset("parquet/allpts.parquet") %>% 
+  filter(PatientICN != 1021757924) # Remove weird ICN where Gender was recorded as "2"
+
+
+# Checking factor levels of each varaible
+  # chk_gender = table(all_pts$Gender) %>% as.data.frame()
+  # chk_BirthDate = table(all_pts$BirthDate) %>% as.data.frame()
+  # chk_DeathDate = table(all_pts$DeathDate) %>% as.data.frame()
 
 # 3. Disposition Tracking
 tracking <- tbl(con_cdw, in_schema('Dim', 'EDISTrackingCode')) %>%
-  filter(SectionDisplayName != 'Patient Name Entered in Error') %>%
+  filter(SectionDisplayName != 'Patient Name Entered in Error') %>% # Remove erroneous disposition names
   select(EDISTrackingCodeSID, Sta3n, SectionDisplayName) %>%
   collect()
 
 # 4. ED Visits
+
 # Take all ED visits in the EDISLog that are in our cohort.
 # With arrival date after 1-1-2011 and before 1-1-2025
 
@@ -229,12 +248,13 @@ ed_visits_vitals <- ed_visits_raw %>%
 
 # 5. Vitals
 # Vitals data for first 4 hours of all ED visits aggregated in SQL.
-# NOTE: See separate SQL script for vitals extraction
 
-# Load vitals table (assumes it's been created separately)
+# See Pull Vitals.sql and Pull Vitals (SQL Code).R
+
+# No NAs
 vital_tbl <- tbl(con_vinci, in_schema('Dflt', 'Vitals')) %>% 
   arrange(EDISLogSID, VitalType, VitalSignTakenDateTime) %>%
-  distinct(EDISLogSID, VitalType, .keep_all = TRUE) %>%
+  distinct(EDISLogSID, VitalType, .keep_all = TRUE) %>%  # Take distinct rows of each VitalType per EDISLogSID and keep all variables.
   collect() 
 
 vital_tbl_summary <- vital_tbl %>%
@@ -243,9 +263,9 @@ vital_tbl_summary <- vital_tbl %>%
 ed_visits_vitals <- open_dataset("parquet/ed_visits_vitals.parquet") %>% 
   inner_join(vital_tbl_summary, by = "EDISLogSID")
 
-# 6. Add flag variable for admission
+# 8. Add flag variable for admission
 
-# Regex patterns for identifying admission types
+# first, broadly identify potential admits "admit_raw"
 regex_admit <- paste0(
   c('adm', 'amit', 'telemetry', 'tele ', 'tele$', 'icu', 
     'pcu', 'progressive', 'mod$', 'neuro', 'coronary',
@@ -255,14 +275,14 @@ regex_admit <- paste0(
     'bed ready', 'spinal', '^or$', 'pacu', 'mental health annex', 'psych ed'),
   collapse = '|')
 
-# Indicates likely non-acute care and/or discharge
+# indicates likely non-acute care and/or discharge, regardless of "admit_raw" classification
 regex_non_acute <- paste0(
   c('clinic', 'nurse', 'triage', 'pharma', 'primary', 'pcp', 'refer', 'urgent', 'tcu',
     'ciu', 'clc', 'cpc', 'hospice', 'outpat', 'dom', 'rehab', 'virt', 'nh', 'nursing',
     'snf', 'home', 'warrior', 'non acute', 'pct', 'pavilion'),
   collapse = '|')
 
-# Indicates held observation
+# indicates held observation, regardless of "admit_raw" classification
 regex_obs <- paste0(
   c('obs', 'dou$', 'cdu', 'clinical decision unit', 'eou', 'obers', '23hr', 'hold', 'board'),
   collapse = '|')
@@ -271,7 +291,7 @@ regex_ed_obs <- paste0(
   c('^ed obs', ' ed obs', ' er obs', 'hold', 'board'),
   collapse = '|')
 
-# Patient left without being discharged by attending
+# will want to filter these out -- they left without being discharged by attending
 regex_left <- paste0(
   c('left', 'ama', 'against', 'elope', 'withdraw', 'absent', 'unknown', 'awaiting', 'cancel'),
   collapse = '|')
@@ -283,21 +303,33 @@ regex_transfer <- paste0(
 # Load ED datasets
 ed_visits_vitals <- ed_visits_vitals %>% collect()
 
-# Manipulate disposition variable to create admit and died flags
+# Manipulate disposition variable to create admit and died.
 ed_visits_vitals<- ed_visits_vitals %>%
-  mutate(disp_name = trimws(str_replace_all(str_replace_all(tolower(Disposition), '[.]', ''), '[^a-z0-9]', ' ')),
-         admit_raw = as.numeric(str_detect(disp_name, regex_admit)),
-         ed_obs = as.numeric(str_detect(disp_name, regex_ed_obs)),
-         obs = as.numeric(str_detect(disp_name, regex_obs)),
-         left = as.numeric(str_detect(disp_name, regex_left)),
-         error = as.numeric(str_detect(disp_name, 'error')),
-         died = as.numeric(str_detect(disp_name, 'decease')),
-         non_acute = as.numeric(str_detect(disp_name, regex_non_acute)),
-         transfer = as.numeric(str_detect(disp_name, regex_transfer) & non_acute!=1 & admit_raw!= 1),
-         transfer = ifelse(str_detect(disp_name, '911 transfer'), 1, transfer),
+  mutate(disp_name = trimws(str_replace_all(str_replace_all(tolower(Disposition), '[.]', ''), '[^a-z0-9]', ' ')), # lowercase, remove ".", then remove all that start with a-z0-9 (e.g. a2, b3, etc.), trim white space.
+         admit_raw = as.numeric(str_detect(disp_name, regex_admit)), # 1 if any of the n-grams in regex_admit are detected.
+         ed_obs = as.numeric(str_detect(disp_name, regex_ed_obs)), # 1 if any of the n-grams in regex_ed_obs are detected.
+         obs = as.numeric(str_detect(disp_name, regex_obs)), # 1 if any of the n-grams in regex_obs are detected.
+         left = as.numeric(str_detect(disp_name, regex_left)), # 1 if any of the n-grams in regex_left are detected.
+         error = as.numeric(str_detect(disp_name, 'error')), # 1 if any of the n-grams in error are detected.
+         died = as.numeric(str_detect(disp_name, 'decease')), # 1 if any of the n-grams in decease are detected.
+         non_acute = as.numeric(str_detect(disp_name, regex_non_acute)), # 1 if any of the n-grams in regex_non_acute are detected.
+         transfer = as.numeric(str_detect(disp_name, regex_transfer) & non_acute!=1 & admit_raw!= 1), # 1 if any of the n-grams in regex_transfer are detected, and none of the ngrams in non_acute and admit are detected.
+         transfer = ifelse(str_detect(disp_name, '911 transfer'), 1, transfer),  #exception to rule
          unclear = as.numeric((admit_raw != 1 & str_detect(disp_name, 'ud triage|wait')) |
-                                disp_name == '' | is.na(disp_name)),
-         admit = ifelse(admit_raw == 1 | transfer == 1 | obs == 1, 1, 0),
-         admit = ifelse(non_acute == 1, 0, admit))
+                                disp_name == '' | is.na(disp_name)),  # missing disposition
+         admit = ifelse(admit_raw == 1 | transfer == 1 | obs == 1, 1, 0), # admit if admit, transfer, or observation.
+         admit = ifelse(non_acute == 1, 0, admit)) # if non-acute, then change admit to 0, otherwise keep admit the same.
 
 write_parquet(ed_visits_vitals, 'parquet/ed_visits_vitals.parquet')
+
+#ed_visits <- open_dataset("parquet/ed_visits_vitals.parquet.parquet") %>% collect()
+
+
+
+
+
+
+
+
+
+

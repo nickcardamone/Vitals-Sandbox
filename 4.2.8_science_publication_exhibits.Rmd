@@ -1,0 +1,2252 @@
+---
+title: "Left Digit Bias in the Emergency Room: Publication Exhibits"
+author: "Nick Cardamone"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: false
+  pdf_document:
+    toc: true
+    latex_engine: xelatex
+    keep_tex: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = FALSE,
+  message    = FALSE,
+  warning    = FALSE,
+  cache      = FALSE,
+  fig.align  = "center",
+  dpi        = 300
+)
+```
+
+```{r libraries, include=FALSE}
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(dbplyr)
+  library(rdrobust)
+  library(RDHonest)
+  library(sandwich)
+  library(lmtest)
+  library(DBI)
+ # library(VINCI)
+  library(arrow)
+  library(data.table)
+  library(tidyverse)
+  library(ggplot2)
+  library(grDevices)
+  library(ggh4x)
+  library(patchwork)
+  library(table1)
+  library(scales)
+  library(forestploter)
+  library(grid)
+  library(kableExtra)
+  library(openxlsx)
+  library(RColorBrewer)
+})
+```
+
+```{r directories, include=FALSE}
+"P:/ORD_Schwartz_202412057D/nick/Vitals Sandbox/R/Vitals-Sandbox/VS-3 Publication Analyses"
+
+output_dir <- "publication_outputs_5_26_2026"
+data_dir   <- "publication_data_5_26_2026"
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(data_dir,   recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r theme, include=FALSE}
+# NBER-compliant figure theme: Helvetica, enclosed box, no figure-level title
+theme_science <- function(base_size = 9) {
+  ggplot2::theme_minimal(base_size = base_size) +
+    ggplot2::theme(
+      text         = ggplot2::element_text(family = "sans"),
+      plot.title   = ggplot2::element_text(size = base_size, face = "plain"),
+      plot.title.position = "plot",
+      axis.title   = ggplot2::element_text(size = base_size),
+      axis.text    = ggplot2::element_text(size = base_size - 1),
+      strip.text   = ggplot2::element_text(size = base_size),
+      legend.position  = "none",
+      panel.grid.minor = ggplot2::element_blank(),
+      panel.border     = ggplot2::element_rect(colour = "black", fill = NA,
+                                               linewidth = 0.4),
+      panel.background = ggplot2::element_rect(fill = "white", colour = NA)
+    )
+}
+
+'%!in%' <- function(x, y) !('%in%'(x, y))
+```
+
+```{r core-functions, include=FALSE}
+# ## Core RD Analysis Function ##############################################─
+analyze_outcome <- function(dat, outcome, cutoff = 101,
+                            model = c("NULL", "TIME", "DEMO_TIME", "PROVIDER", "TIME_PROVIDER", "DEMO_TIME_PROVIDER"),
+                            covs_label = "site_time",
+                            method = "rdrobust",
+                            h_override = 0.5589,
+                            plot_mode = "raw") {
+  # plot_mode: character vector — any combination of "raw", "adjusted", "anchored".
+  #   "raw"      — triangular-kernel lm on raw y (default).
+  #   "adjusted" — partial out model covariates before fitting; dots reflect adjusted y.
+  #   "anchored" — raw y fit; right-side line shifted so gap at cutoff == rdrobust estimate.
+  # Multiple modes (e.g. plot_mode = c("raw","anchored")) overlay both in fitted_values_df,
+  # distinguished by the `plot_mode` column.
+  model  <- match.arg(model)
+  method <- match.arg(method)
+  warn_vec <- character()
+  capture_warning <- function(expr) {
+    withCallingHandlers(expr, warning = function(w) {
+      warn_vec <<- c(warn_vec, conditionMessage(w)); invokeRestart("muffleWarning")
+    })
+  }
+  
+  # --- guard: outcome not found ---
+  empty_summary <- function() {
+    tibble(method = method, covs = covs_label, outcome = outcome,
+           bandwidth = NA_real_,
+           n_total = 0L, mean_total = NA_real_, sd_total = NA_real_,
+           n_narrow = 0L, mean_narrow = NA_real_, sd_narrow = NA_real_,
+           n_in_bw = 0L, mean_in_bw = NA_real_, sd_in_bw = NA_real_,
+           n_below_cutoff = 0L, mean_below_cutoff = NA_real_, sd_below_cutoff = NA_real_,
+           n_at_or_above_cutoff = 0L, mean_at_or_above_cutoff = NA_real_, sd_at_or_above_cutoff = NA_real_,
+           estimate = NA_real_, se = NA_real_, p_value = NA_real_,
+           ci_low = NA_real_, ci_high = NA_real_, pct_change = NA_real_,
+           warnings = paste(unique(warn_vec), collapse = " | "))
+  }
+  
+  if (!(outcome %in% names(dat))) {
+    warn_vec <- c(warn_vec, paste0("Outcome not found: ", outcome))
+    return(list(summary = empty_summary(), fitted_values = NULL, raw_means = NULL))
+  }
+  
+  df <- dat
+  names(df)[names(df) == outcome] <- "y"
+  
+  if (!nrow(df)) {
+    warn_vec <- c(warn_vec, "No non-missing rows after filtering")
+    return(list(summary = empty_summary(), fitted_values = NULL, raw_means = NULL))
+  }
+  
+  # --- raw means across all temps ---
+  raw_means_df <- df %>%
+    dplyr::group_by(TEMPERATURE) %>%
+    dplyr::summarize(y_raw_mean = mean(y, na.rm = TRUE),
+                     n_obs_raw  = dplyr::n(), .groups = "drop") %>%
+    dplyr::arrange(TEMPERATURE)
+  
+  bw_use <- h_override
+  
+  # --- within-bandwidth statistics ---
+  in_bw <- df %>% dplyr::filter(TEMPERATURE >= cutoff - bw_use & TEMPERATURE <= cutoff + bw_use)
+  n_in_bw    <- nrow(in_bw)
+  mean_in_bw <- if (n_in_bw > 0) mean(in_bw$y, na.rm = TRUE) else NA_real_
+  sd_in_bw   <- if (n_in_bw > 1) sd(in_bw$y,   na.rm = TRUE) else NA_real_
+  
+  left_w  <- in_bw[in_bw$TEMPERATURE <  cutoff, , drop = FALSE]
+  right_w <- in_bw[in_bw$TEMPERATURE >= cutoff, , drop = FALSE]
+  
+  mean_below_cutoff       <- if (nrow(left_w)  > 0) mean(left_w$y,  na.rm = TRUE) else NA_real_
+  sd_below_cutoff         <- if (nrow(left_w)  > 1) sd(left_w$y,    na.rm = TRUE) else NA_real_
+  n_below_cutoff          <- as.integer(nrow(left_w))
+  mean_at_or_above_cutoff <- if (nrow(right_w) > 0) mean(right_w$y, na.rm = TRUE) else NA_real_
+  sd_at_or_above_cutoff   <- if (nrow(right_w) > 1) sd(right_w$y,   na.rm = TRUE) else NA_real_
+  n_at_or_above_cutoff    <- as.integer(nrow(right_w))
+  
+  # --- narrow window (cutoff-1 to cutoff+1, i.e. 100-102 for cutoff = 101) ---
+  narrow_w    <- df %>% dplyr::filter(TEMPERATURE >= cutoff - 1 & TEMPERATURE <= cutoff + 1)
+  n_narrow    <- as.integer(nrow(narrow_w))
+  mean_narrow <- if (n_narrow > 0) mean(narrow_w$y, na.rm = TRUE) else NA_real_
+  sd_narrow   <- if (n_narrow > 1) sd(narrow_w$y,   na.rm = TRUE) else NA_real_
+  
+  # --- RD estimate via rdrobust (run before fitted values to support "anchored" mode) ---
+  estimate <- se <- ci_low <- ci_high <- NA_real_
+  
+  if (method == "rdrobust") {
+    covs_matrix <- switch(model,
+                          "NULL"      = NULL,
+                          "TIME"      = cbind(df$site, df$hour, df$weekday, df$month, df$year),
+                          "DEMO_TIME" = cbind(df$site, df$hour, df$weekday, df$month, df$year,
+                                              df$age_bin, df$comorb_sum, df$raceeth, df$female),
+                          "PROVIDER"      =  cbind(df$provider_id),
+                          "TIME_PROVIDER"      = cbind(df$site, df$hour, df$weekday, df$month, df$year),
+                          "DEMO_TIME_PROVIDER" = cbind(df$site, df$hour, df$weekday, df$month, df$year,
+                                              df$age_bin, df$comorb_sum, df$raceeth, df$female, df$provider_id),
+    )
+    rd_fit <- capture_warning(tryCatch(
+      rdrobust::rdrobust(y = df$y, x = df$TEMPERATURE, c = cutoff,
+                         covs = covs_matrix,
+                         h = c(bw_use, bw_use), p = 1,
+                         kernel = "uniform", masspoints = "adjust", vce = "hc1"),
+      error = function(e) { warn_vec <<- c(warn_vec, paste0("rdrobust failed: ", conditionMessage(e))); NULL }
+    ))
+    if (!is.null(rd_fit)) {
+      idx <- 1L
+      if (!is.null(rd_fit$coef) && length(rd_fit$coef) >= idx) estimate <- as.numeric(rd_fit$coef[idx])
+      if (!is.null(rd_fit$se)   && length(rd_fit$se)   >= idx) se       <- as.numeric(rd_fit$se[idx])
+      if (!is.null(rd_fit$ci)   && nrow(rd_fit$ci)     >= idx) { ci_low <- as.numeric(rd_fit$ci[idx, 1]); ci_high <- as.numeric(rd_fit$ci[idx, 2]) }
+      if ((is.na(ci_low) || is.na(ci_high)) && !is.na(estimate) && !is.na(se)) { ci_low <- estimate - 1.96 * se; ci_high <- estimate + 1.96 * se }
+    }
+  }
+  
+  # --- Covariate formula for "adjusted" mode (keyed on model) ---
+  adj_cov_vars <- switch(model,
+                         "NULL"      = NULL,
+                         "TIME"      = c("site", "hour", "weekday", "month", "year"),
+                         "DEMO_TIME" = c("site", "hour", "weekday", "month", "year", "age_bin", "comorb_sum", "raceeth", "female"),
+                         "PROVIDER"      = c("provder_id"),
+                         "TIME_PROVIDER"      = c("site", "hour", "weekday", "month", "year", "provider_id"),
+                         "DEMO_TIME_PROVIDER" = c("site", "hour", "weekday", "month", "year", "age_bin", "comorb_sum", "raceeth", "female", "provider_id")
+  )
+  
+  # --- local-linear fitted values — one pass per requested plot_mode ---
+  tri_w <- function(z) { u <- abs((z - cutoff) / bw_use); ifelse(u <= 1, 1 - u, 0) }
+  
+  unique_temps <- sort(unique(in_bw$TEMPERATURE))
+  left_temps   <- unique_temps[unique_temps <  cutoff]
+  right_temps  <- unique_temps[unique_temps >= cutoff]
+  if (length(left_temps)  > 0 && max(left_temps)  < cutoff) left_temps  <- c(left_temps,  cutoff)
+  if (length(right_temps) > 0 && min(right_temps) > cutoff) right_temps <- c(cutoff, right_temps)
+  
+  fitted_list <- lapply(plot_mode, function(pm) {
+    
+    # Compute y_plot for this mode
+    y_plot <- in_bw$y
+    if (pm == "adjusted" && !is.null(adj_cov_vars)) {
+      adj_f <- as.formula(paste("y ~", paste(adj_cov_vars, collapse = " + ")))
+      cov_fit_adj <- tryCatch(lm(adj_f, data = in_bw), error = function(e) NULL)
+      if (!is.null(cov_fit_adj))
+        y_plot <- residuals(cov_fit_adj) + mean(in_bw$y, na.rm = TRUE)
+    }
+    
+    lw <- left_w;  lw$y_plot  <- y_plot[in_bw$TEMPERATURE <  cutoff]
+    rw <- right_w; rw$y_plot  <- y_plot[in_bw$TEMPERATURE >= cutoff]
+    
+    fl <- fr <- NULL
+    if (nrow(lw) >= 5) {
+      lw$xc <- lw$TEMPERATURE - cutoff
+      fl <- tryCatch(lm(y_plot ~ xc, lw, weights = tri_w(lw$TEMPERATURE)), error = function(e) NULL)
+    }
+    if (nrow(rw) >= 5) {
+      rw$xc <- rw$TEMPERATURE - cutoff
+      fr <- tryCatch(lm(y_plot ~ xc, rw, weights = tri_w(rw$TEMPERATURE)), error = function(e) NULL)
+    }
+    if (is.null(fl) && is.null(fr)) return(NULL)
+    
+    ldf <- rdf <- NULL
+    if (!is.null(fl) && length(left_temps) > 0) {
+      ldf <- data.frame(TEMPERATURE = left_temps, xc = left_temps - cutoff)
+      ldf$y_fitted <- predict(fl, ldf); ldf$side <- "left"
+    }
+    if (!is.null(fr) && length(right_temps) > 0) {
+      rdf <- data.frame(TEMPERATURE = right_temps, xc = right_temps - cutoff)
+      rdf$y_fitted <- predict(fr, rdf); rdf$side <- "right"
+    }
+    fvdf <- dplyr::bind_rows(ldf, rdf)
+    
+    # "anchored": shift entire right-side line so gap at cutoff == estimate
+    if (pm == "anchored" && !is.na(estimate) && !is.null(fl) && !is.null(fr)) {
+      left_int  <- as.numeric(predict(fl, data.frame(xc = 0)))
+      right_int <- as.numeric(predict(fr, data.frame(xc = 0)))
+      shift <- (left_int + estimate) - right_int
+      fvdf <- fvdf %>% dplyr::mutate(y_fitted = ifelse(side == "right", y_fitted + shift, y_fitted))
+    }
+    
+    # Observed dots at each unique temperature (mean of y_plot)
+    temp_means <- data.frame(TEMPERATURE = in_bw$TEMPERATURE, y_plot_val = y_plot) %>%
+      dplyr::group_by(TEMPERATURE) %>%
+      dplyr::summarize(y_observed = mean(y_plot_val, na.rm = TRUE), n_obs = dplyr::n(), .groups = "drop")
+    
+    fvdf %>%
+      dplyr::left_join(temp_means, by = "TEMPERATURE") %>%
+      dplyr::mutate(plot_mode = pm) %>%
+      dplyr::select(TEMPERATURE, y_fitted, y_observed, n_obs, side, plot_mode)
+  })
+  
+  fitted_values_df <- dplyr::bind_rows(fitted_list)
+  if (nrow(fitted_values_df) == 0) fitted_values_df <- NULL
+  
+  pct_change <- ifelse(is.na(mean_in_bw) || mean_in_bw == 0 || is.na(estimate), NA_real_, round(100 * estimate / mean_in_bw, 2))
+  p_value    <- ifelse(is.na(estimate) || is.na(se) || se == 0, NA_real_, 2 * (1 - pnorm(abs(estimate / se))))
+  
+  n_total    <- nrow(df)
+  mean_total <- if (n_total > 0) mean(df$y, na.rm = TRUE) else NA_real_
+  sd_total   <- if (n_total > 1) sd(df$y, na.rm = TRUE)   else NA_real_
+  
+  summary_result <- tibble(
+    method = method, covs = covs_label, outcome = outcome, bandwidth = bw_use,
+    n_total = as.integer(n_total), mean_total = mean_total, sd_total = sd_total,
+    n_narrow = n_narrow, mean_narrow = mean_narrow, sd_narrow = sd_narrow,
+    n_in_bw = as.integer(n_in_bw), mean_in_bw = mean_in_bw, sd_in_bw = sd_in_bw,
+    n_below_cutoff = n_below_cutoff, mean_below_cutoff = mean_below_cutoff, sd_below_cutoff = sd_below_cutoff,
+    n_at_or_above_cutoff = n_at_or_above_cutoff, mean_at_or_above_cutoff = mean_at_or_above_cutoff, sd_at_or_above_cutoff = sd_at_or_above_cutoff,
+    estimate = estimate, se = se, p_value = p_value, ci_low = ci_low, ci_high = ci_high,
+    pct_change = pct_change,
+    warnings = if (length(warn_vec)) paste(unique(warn_vec), collapse = " | ") else NA_character_
+  )
+  
+  list(summary = summary_result, fitted_values = fitted_values_df, raw_means = raw_means_df)
+}
+
+# --- Backward-compatible wrappers (thin shims) ---
+analyze_outcome_NULL               <- function(dat, outcome, ...) analyze_outcome(dat, outcome, model = "NULL",               ...)
+analyze_outcome_TIME               <- function(dat, outcome, ...) analyze_outcome(dat, outcome, model = "TIME",               ...)
+analyze_outcome_DEMO_TIME          <- function(dat, outcome, ...) analyze_outcome(dat, outcome, model = "DEMO_TIME",          ...)
+analyze_outcome_PROVIDER           <- function(dat, outcome, ...) analyze_outcome(dat, outcome, model = "PROVIDER",           ...)
+analyze_outcome_TIME_PROVIDER      <- function(dat, outcome, ...) analyze_outcome(dat, outcome, model = "TIME_PROVIDER",      ...)
+analyze_outcome_DEMO_TIME_PROVIDER <- function(dat, outcome, ...) analyze_outcome(dat, outcome, model = "DEMO_TIME_PROVIDER", ...)
+
+# --- Batch runner (simplified — delegates to unified function) ---
+run_outcome_batch <- function(df, outcomes, cutoff = 101, bw = 0.5589,
+                              model = "NULL", covs_label = "site_time",
+                              method = "rdrobust", plot_mode = "raw") {
+  purrr::map_dfr(outcomes, function(outcome) {
+    res <- analyze_outcome(df, outcome, cutoff = cutoff, model = model,
+                           covs_label = covs_label, method = method,
+                           h_override = bw, plot_mode = plot_mode)
+    res$summary
+  })
+}
+```
+
+```{r plot-functions, include=FALSE}
+# ## Plotting helpers ########################################################─
+
+# --- Figure 2 style (balance test multi-panel, single-color per panel) ---
+run_rd_data_fig2 <- function(outcomes, labels, xlow = 100, xhigh = 102) {
+  stopifnot(length(outcomes) == length(labels))
+  res_list <- lapply(outcomes, function(out) {
+    analyze_outcome(df %>% filter(TEMPERATURE >= xlow & TEMPERATURE <= xhigh),
+                    outcome = out, cutoff = cutoff, model = "TIME_PROVIDER",
+                    covs_label = "sta3n_time_provider", method = method, h_override = bw)
+  })
+  lines_df <- purrr::imap_dfr(res_list, function(res, nm) {
+    fv <- res$fitted_values
+    if (is.null(fv)) return(NULL)
+    fv %>% dplyr::filter(!is.na(y_fitted)) %>% dplyr::mutate(series = labels[[nm]])
+  })
+  points_df <- purrr::imap_dfr(res_list, function(res, nm) {
+    rm <- res$raw_means
+    if (is.null(rm)) return(NULL)
+    rm %>% dplyr::mutate(series = labels[[nm]])
+  })
+  if (nrow(lines_df))  lines_df$series  <- factor(lines_df$series,  levels = labels)
+  if (nrow(points_df)) points_df$series <- factor(points_df$series, levels = labels)
+  list(lines_df = lines_df, points_df = points_df, outcomes = outcomes, labels = labels)
+}
+
+plot_rd_panel_fig2 <- function(panel_data, fillcolor = "grey",
+                               panel_label = NULL,
+                               ylow = 0, yhigh = 1, xlow = 100, xhigh = 102) {
+  lines_df  <- panel_data$lines_df
+  points_df <- panel_data$points_df
+  outcomes  <- panel_data$outcomes
+
+  is_pct <- any(outcomes %in% c("female", "non_white", "race_nonwhite", "white",
+                                 "race_white", "race_black", "race_hispanic",
+                                 "race_aian", "race_asian", "race_other"))
+
+  p <- ggplot2::ggplot() +
+    ggplot2::annotate("rect",
+                      xmin = cutoff - bw, xmax = cutoff + bw,
+                      ymin = -Inf, ymax = Inf, fill = "grey90", alpha = 0.35) +
+    ggplot2::geom_line(data = lines_df,
+                       ggplot2::aes(x = TEMPERATURE, y = y_fitted, color = fillcolor,
+                                    group = interaction(series, side)),
+                       linewidth = 1.1) +
+    ggplot2::geom_point(data = points_df,
+                        ggplot2::aes(x = TEMPERATURE, y = y_raw_mean,
+                                     color = fillcolor, shape = series),
+                        size = 2.1, alpha = 0.8) +
+    ggplot2::geom_vline(xintercept = cutoff, linetype = "dashed", color = "gray55") +
+    ggplot2::xlim(xlow, xhigh) +
+    ggplot2::labs(x = NULL, y = NULL,
+                  title = if (!is.null(panel_label)) panel_label else NULL) +
+    theme_science() +
+    ggplot2::theme(legend.position = "none")
+
+  if (is_pct) {
+    p <- p + scale_y_continuous(labels = percent_format(accuracy = 1),
+                                limits = c(ylow, yhigh))
+  } else {
+    p <- p + ggplot2::ylim(ylow, yhigh)
+  }
+  p
+}
+
+rd_panel_fig2 <- function(outcomes, labels, fillcolor = "grey", panel_label = NULL,
+                           ylow = 0, yhigh = 1, xlow = 100, xhigh = 102) {
+  pd <- run_rd_data_fig2(outcomes, labels, xlow, xhigh)
+  plot_rd_panel_fig2(pd, fillcolor = fillcolor, panel_label = panel_label,
+                     ylow = ylow, yhigh = yhigh, xlow = xlow, xhigh = xhigh)
+}
+
+# --- Figures 3–7 style (DEMO_TIME, faceted by outcome label) ---
+run_rd_data <- function(outcomes, labels, colors, xlow = 100, xhigh = 102) {
+  stopifnot(length(outcomes) == length(labels))
+  outcome_levels <- unname(labels)
+  res_list <- lapply(outcomes, function(out) {
+    analyze_outcome(df %>% filter(TEMPERATURE >= xlow & TEMPERATURE <= xhigh),
+                    outcome = out, cutoff = cutoff, model = "DEMO_TIME_PROVIDER",
+                    covs_label = "sta3n_time_demo_provider", method = method, h_override = bw)
+  })
+  lines_df <- purrr::imap_dfr(res_list, function(res, nm) {
+    fv <- res$fitted_values
+    if (is.null(fv)) return(NULL)
+    fv %>% dplyr::filter(!is.na(y_fitted)) %>%
+      dplyr::mutate(outcome = labels[[nm]], color = colors[[nm]])
+  })
+  points_df <- purrr::imap_dfr(res_list, function(res, nm) {
+    rm <- res$raw_means
+    if (is.null(rm)) return(NULL)
+    rm %>% dplyr::mutate(outcome = labels[[nm]], color = colors[[nm]])
+  })
+  if (nrow(lines_df))  lines_df  <- lines_df  %>%
+    dplyr::mutate(outcome = factor(outcome, levels = outcome_levels))
+  if (nrow(points_df)) points_df <- points_df %>%
+    dplyr::mutate(outcome = factor(outcome, levels = outcome_levels))
+  list(lines_df = lines_df, points_df = points_df, outcomes = outcomes,
+       labels = labels, colors = colors)
+}
+
+plot_rd_panel <- function(panel_data, panel_label = NULL, subtitle = NULL,
+                          ylow = 0, yhigh = 1, xlow = 100, xhigh = 102) {
+  lines_df  <- panel_data$lines_df
+  points_df <- panel_data$points_df
+  outcomes  <- panel_data$outcomes
+
+  p <- ggplot2::ggplot() +
+    ggplot2::annotate("rect",
+                      xmin = cutoff - bw, xmax = cutoff + bw,
+                      ymin = -Inf, ymax = Inf, fill = "grey90", alpha = 0.35) +
+    ggplot2::geom_line(data = lines_df,
+                       ggplot2::aes(x = TEMPERATURE, y = y_fitted, color = color,
+                                    group = interaction(outcome, side)),
+                       linewidth = 0.75) +
+    ggplot2::geom_point(data = points_df,
+                        ggplot2::aes(x = TEMPERATURE, y = y_raw_mean, color = color),
+                        size = 1.5, alpha = 0.8) +
+    ggplot2::geom_vline(xintercept = cutoff, linetype = "dashed", color = "gray55") +
+    ggplot2::facet_grid(rows = ggplot2::vars(outcome), scales = "free_y",
+                        space = "fixed", switch = "y") +
+    ggplot2::scale_color_identity() +
+    ggplot2::coord_cartesian(ylim = c(ylow, yhigh)) +
+    ggplot2::xlim(xlow, xhigh) +
+    ggplot2::labs(x = NULL, y = NULL,
+                  title = if (!is.null(panel_label)) panel_label else NULL) +
+    theme_science() +
+    ggplot2::theme(
+      legend.position   = "none",
+      strip.placement   = "outside",
+      strip.text.y.left = ggplot2::element_text(angle = 0, hjust = 0,
+                                                family = "Helvetica", size = 9)
+    )
+
+  if (all(!outcomes %in% c("count_M", "count_R", "count_L"))) {
+    p <- p + scale_y_continuous(labels = percent_format(accuracy = 1))
+  }
+  p
+}
+
+rd_panel <- function(outcomes, labels, colors, panel_label = NULL,
+                     ylow = 0, yhigh = 1, xlow = 100, xhigh = 102) {
+  pd <- run_rd_data(outcomes, labels, colors, xlow, xhigh)
+  plot_rd_panel(pd, panel_label = panel_label,
+                ylow = ylow, yhigh = yhigh, xlow = xlow, xhigh = xhigh)
+}
+
+# Panel data cache helpers
+save_panel_data <- function(panel_data, name, dir = data_dir) {
+  write.csv(panel_data$lines_df,  file.path(dir, paste0(name, "_lines.csv")),  row.names = FALSE)
+  write.csv(panel_data$points_df, file.path(dir, paste0(name, "_points.csv")), row.names = FALSE)
+  meta <- data.frame(
+    outcome = panel_data$outcomes,
+    label   = unname(panel_data$labels),
+    color   = if (!is.null(panel_data$colors)) unname(panel_data$colors) else NA_character_,
+    stringsAsFactors = FALSE
+  )
+  write.csv(meta, file.path(dir, paste0(name, "_meta.csv")), row.names = FALSE)
+  invisible(panel_data)
+}
+
+load_panel_data <- function(name, dir = data_dir) {
+  lines_df  <- read.csv(file.path(dir, paste0(name, "_lines.csv")),  stringsAsFactors = FALSE)
+  points_df <- read.csv(file.path(dir, paste0(name, "_points.csv")), stringsAsFactors = FALSE)
+  meta      <- read.csv(file.path(dir, paste0(name, "_meta.csv")),   stringsAsFactors = FALSE)
+  outcomes <- meta$outcome
+  labels   <- setNames(meta$label,  meta$outcome)
+  colors   <- setNames(meta$color,  meta$outcome)
+  outcome_levels <- unname(labels)
+  if ("outcome" %in% names(lines_df))  lines_df$outcome  <- factor(lines_df$outcome,  levels = outcome_levels)
+  if ("outcome" %in% names(points_df)) points_df$outcome <- factor(points_df$outcome, levels = outcome_levels)
+  list(lines_df = lines_df, points_df = points_df, outcomes = outcomes,
+       labels = labels, colors = colors)
+}
+```
+
+```{r forest-function, include=FALSE}
+# --- Aligned forest plot (ggplot2 + patchwork) ---
+build_aligned_forest <- function(subgroup_table, outcomes_list,
+                                 scale_pct_outcomes = NULL,
+                                 ci_col_widths = rep(1.5, length(outcomes_list)),
+                                 file_path = NULL,
+                                 fig_width = 18.4, fig_height = 12,
+                                 title = NULL) {
+
+  first_outcome <- names(outcomes_list)[1]
+
+  # Row metadata from the first outcome (includes header rows)
+  row_meta <- subgroup_table %>%
+    dplyr::filter(is.na(outcome) | outcome == first_outcome) %>%
+    dplyr::mutate(
+      is_hdr        = is.na(estimate),
+      N_label       = dplyr::if_else(!is.na(n_below),
+                                     paste0(n_below, "/", n_above), ""),
+      Subgroup_disp = dplyr::if_else(is_hdr, Subgroup, paste0("   ", Subgroup))
+    )
+
+  n_rows <- nrow(row_meta)
+  row_meta$y <- rev(seq_len(n_rows))   # top row = highest y
+
+  HDR_Y <- n_rows + 0.72   # y for column header labels
+  SEP_Y <- n_rows + 0.32   # y for bottom edge of header band
+  y_lim <- c(0.5, n_rows + 1.35)
+
+  # Text panels: invisible x-axis text reserves the same vertical space as CI
+  # panel tick labels, keeping rows aligned across all patchwork columns.
+  theme_text <- ggplot2::theme_minimal(base_size = 7) +
+    ggplot2::theme(
+      text             = ggplot2::element_text(family = "sans"),
+      axis.title       = ggplot2::element_blank(),
+      axis.text.y      = ggplot2::element_blank(),
+      axis.ticks.y     = ggplot2::element_blank(),
+      axis.text.x      = ggplot2::element_text(color = "transparent", size = 6,
+                                               family = "sans"),
+      axis.ticks.x     = ggplot2::element_blank(),
+      axis.line.x      = ggplot2::element_blank(),
+      panel.grid       = ggplot2::element_blank(),
+      panel.border     = ggplot2::element_blank(),
+      panel.background = ggplot2::element_rect(fill = "white", colour = NA),
+      plot.background  = ggplot2::element_rect(fill = "white", colour = NA),
+      plot.margin      = ggplot2::margin(2, 2, 2, 2, "mm")
+    )
+
+  # CI panels match theme_science: sans, white background, black panel border
+  theme_ci <- ggplot2::theme_minimal(base_size = 7) +
+    ggplot2::theme(
+      text               = ggplot2::element_text(family = "sans"),
+      axis.title         = ggplot2::element_blank(),
+      axis.text.y        = ggplot2::element_blank(),
+      axis.ticks.y       = ggplot2::element_blank(),
+      axis.text.x        = ggplot2::element_text(size = 6, family = "sans"),
+      axis.ticks.x       = ggplot2::element_line(linewidth = 0.3, color = "black"),
+      axis.line.x        = ggplot2::element_line(color = "black", linewidth = 0.4),
+      panel.grid.minor   = ggplot2::element_blank(),
+      panel.grid.major.y = ggplot2::element_blank(),
+      panel.grid.major.x = ggplot2::element_line(color = "gray90", linewidth = 0.25),
+      panel.border       = ggplot2::element_rect(colour = "black", fill = NA,
+                                                  linewidth = 0.4),
+      panel.background   = ggplot2::element_rect(fill = "white", colour = NA),
+      plot.background    = ggplot2::element_rect(fill = "white", colour = NA),
+      plot.margin        = ggplot2::margin(2, 3, 2, 3, "mm")
+    )
+
+  # Light-gray header band + separator, drawn first so text/points sit on top
+  add_header_band <- function(p) {
+    p +
+      ggplot2::annotate("rect",
+                        xmin = -Inf, xmax = Inf,
+                        ymin = SEP_Y, ymax = y_lim[2],
+                        fill = "gray95", color = NA) +
+      ggplot2::annotate("segment",
+                        x = -Inf, xend = Inf,
+                        y = SEP_Y, yend = SEP_Y,
+                        color = "gray40", linewidth = 0.4)
+  }
+
+  # --- Panel 1: Subgroup labels ---
+  p_labels <- add_header_band(
+    ggplot2::ggplot(row_meta, ggplot2::aes(y = y))
+  ) +
+    ggplot2::geom_text(
+      ggplot2::aes(x = 0, label = Subgroup_disp,
+                   fontface = ifelse(is_hdr, "bold", "plain")),
+      hjust = 0, size = 2.3, color = "black", family = "Arial"
+    ) +
+    ggplot2::annotate("text", x = 0, y = HDR_Y, label = "Subgroup",
+                      hjust = 0, fontface = "bold", size = 2.5,
+                      family = "Arial") +
+    ggplot2::scale_x_continuous(limits = c(-0.05, 1), expand = c(0, 0),
+                                breaks = c(0, 1), labels = c(" ", " ")) +
+    ggplot2::scale_y_continuous(limits = y_lim, expand = c(0, 0)) +
+    theme_text
+
+  # --- Panel 2: N (Below/Above) column ---
+  p_n <- add_header_band(
+    ggplot2::ggplot(row_meta, ggplot2::aes(y = y))
+  ) +
+    ggplot2::geom_text(
+      ggplot2::aes(x = 0.5, label = N_label),
+      hjust = 0.5, size = 2.2, color = "black", family = "Arial"
+    ) +
+    ggplot2::annotate("text", x = 0.5, y = HDR_Y,
+                      label = "N\n(Below/Above)",
+                      hjust = 0.5, fontface = "bold", size = 2.3,
+                      family = "Arial") +
+    ggplot2::scale_x_continuous(limits = c(0, 1), expand = c(0, 0),
+                                breaks = c(0, 1), labels = c(" ", " ")) +
+    ggplot2::scale_y_continuous(limits = y_lim, expand = c(0, 0)) +
+    theme_text
+
+  # --- Panels 3+: one CI panel per outcome ---
+  ci_panels <- lapply(names(outcomes_list), function(oname) {
+
+    odata <- subgroup_table %>%
+      dplyr::filter(is.na(outcome) | outcome == oname) %>%
+      dplyr::mutate(y = rev(dplyr::row_number()))
+
+    est <- odata$estimate
+    lo  <- odata$ci_low
+    hi  <- odata$ci_high
+
+    if (!is.null(scale_pct_outcomes) && oname %in% scale_pct_outcomes) {
+      est <- est * 100; lo <- lo * 100; hi <- hi * 100
+    }
+
+    plot_df <- dplyr::tibble(y = odata$y, est = est, lo = lo, hi = hi) %>%
+      dplyr::filter(!is.na(est))
+
+    all_vals <- c(plot_df$est, plot_df$lo, plot_df$hi)
+    all_vals  <- all_vals[!is.na(all_vals)]
+    if (!length(all_vals)) {
+      ticks <- c(-1, 0, 1)
+    } else {
+      rng   <- range(all_vals)
+      # Minimum padding of 0.30 prevents tight-range panels from appearing squished
+      pad   <- max(diff(rng) * 0.25, 0.30)
+      ticks <- pretty(c(rng[1] - pad, rng[2] + pad), n = 4)
+    }
+    xl <- range(ticks) + diff(range(ticks)) * c(-0.08, 0.08)
+
+    add_header_band(
+      ggplot2::ggplot(plot_df, ggplot2::aes(x = est, y = y))
+    ) +
+      ggplot2::geom_vline(xintercept = 0, linetype = "dashed",
+                          color = "gray50", linewidth = 0.35) +
+      ggplot2::geom_errorbarh(
+        ggplot2::aes(xmin = lo, xmax = hi),
+        width = 0.35, linewidth = 0.5, color = "black", na.rm = TRUE
+      ) +
+      ggplot2::geom_point(shape = 18, size = 2.5, color = "black", na.rm = TRUE) +
+      ggplot2::annotate("text",
+                        x = mean(range(ticks)), y = HDR_Y,
+                        label = outcomes_list[[oname]],
+                        hjust = 0.5, fontface = "bold", size = 2.3,
+                        family = "Arial") +
+      ggplot2::scale_x_continuous(limits = xl, breaks = ticks, expand = c(0, 0)) +
+      ggplot2::scale_y_continuous(limits = y_lim, expand = c(0, 0)) +
+      theme_ci
+  })
+
+  # --- Combine all panels ---
+  all_panels <- c(list(p_labels, p_n), ci_panels)
+  widths     <- c(3, 1.3, ci_col_widths)
+
+  combined <- patchwork::wrap_plots(all_panels, nrow = 1, widths = widths)
+
+  if (!is.null(title)) {
+    combined <- combined + patchwork::plot_annotation(title = title)
+  }
+
+  if (!is.null(file_path)) {
+    ggplot2::ggsave(file_path, combined,
+                    width = fig_width, height = fig_height,
+                    units = "cm", dpi = 300)
+  }
+
+  combined
+}
+```
+
+```{r data-load, include=FALSE, cache=TRUE}
+# ## Data loading ############################################################─
+con_vinci <- dbConnect(odbc::odbc(), dsn = "VHACDWRB02_17", timeout = 10, database = "ORD_Schwartz_202412057D")
+con_cdw <- dbConnect(odbc::odbc(), dsn = "VHACDWRB02_17", timeout = 10, database = "CDWWork")
+cw_sid <- tbl(con_vinci, in_schema('Dflt', 'cw_sid'))
+```
+
+
+```{r cohort-creation}
+analysis_ds <- open_dataset("P:/ORD_Schwartz_202412057D/nick/Vitals Sandbox/R/Vitals-Sandbox/parquet/analysis_dataset_filtered.parquet") %>%
+  filter(TEMPERATURE >= 97 & TEMPERATURE <= 105 &
+           TEMPERATURE == floor(TEMPERATURE * 10) / 10) %>%
+  dplyr::mutate(
+    #source     = "Body Temperature",
+    non_white  = if_else(raceeth != "WHITE", 1, 0),
+    female     = if_else(gender == "F", 1, 0),
+    male       = if_else(gender == "M", 1, 0),
+    white      = if_else(raceeth == "WHITE", 1, 0)
+  ) %>%
+  collect()
+
+med_outcomes <- open_dataset("med_outcomes_may21.parquet") %>% collect()
+lab_outcomes <- open_dataset("lab_outcomes_may21.parquet") %>% collect()
+rads_outcomes <- open_dataset("P:/ORD_Schwartz_202412057D/nick/Vitals Sandbox/R/Vitals-Sandbox/parquet/rads_outcomes_april22.parquet") %>% collect()
+
+analysis_ds_with_icu <- open_dataset("P:/ORD_Schwartz_202412057D/nick/Vitals Sandbox/R/Vitals-Sandbox/parquet/analysis_ds_with_icu.parquet") %>% 
+  select(EDISLogSID, icu_any_30, icu_medical_30) %>% 
+  collect() 
+
+#  Load physician indicator from provider info parquet 
+prov_info <- open_dataset("P:/ORD_Schwartz_202412057D/nick/Vitals Sandbox/R/Vitals-Sandbox/parquet/ed_prov_info.parquet") %>%
+  filter(physician == 1) %>%
+  transmute(EDISLogSID = as.character(EDISLogSID), physician, nonphysician) %>% collect()
+
+analysis_ds <- analysis_ds %>%
+  inner_join(prov_info %>% mutate(EDISLogSID = as.character(EDISLogSID)), by = "EDISLogSID")
+
+# Join all the outcome datasets together with the analytical dataset:
+analysis_ds <- analysis_ds %>%
+  left_join(med_outcomes, by = "EDISLogSID") %>%
+  left_join(lab_outcomes, by = "EDISLogSID") %>%
+  left_join(rads_outcomes, by = "EDISLogSID") %>%
+  left_join(analysis_ds_with_icu, by = "EDISLogSID")
+
+analysis_ds <- analysis_ds %>%
+  transmute(
+    EDISLogSID, 
+    PatientSID, 
+    PatientArrivalDateTime, 
+    Age,
+    comorb_sum    = coalesce(comorb_sum, 0),
+    days_inpatient,
+    site, 
+    provider_id = as.factor(provider_id),
+    hour, 
+    weekday, 
+    month, 
+    year,
+    TEMPERATURE,
+    count_L = coalesce(count_L, 0),
+    count_R = coalesce(count_R, 0),
+    count_M = coalesce(count_M, 0),
+    admit,
+    raceeth, non_white, female, male, white,
+    is_any_abx          = coalesce(is_any_abx, 0),
+    is_top3             = coalesce(is_top3, 0),
+    is_sodium_chloride  = coalesce(is_sodium_chloride, 0),
+    is_acetaminophen    = coalesce(is_acetaminophen, 0),
+    is_prednisone       = coalesce(is_prednisone, 0),
+    is_ondansetron      = coalesce(is_ondansetron, 0),
+    is_Blood_Culture    = coalesce(is_Blood_Culture, 0),
+    is_CBC              = coalesce(is_CBC, 0),
+    is_Lactate          = coalesce(is_Lactate, 0),
+    is_UA               = coalesce(is_UA, 0),
+    is_MRI              = coalesce(is_MRI, 0),
+    is_CT               = coalesce(is_CT, 0),
+    is_CT_MRI           = coalesce(is_CT_MRI, 0),
+    dead30,
+    icu_any_30    = coalesce(icu_any_30, 0),
+    icu_medical_30 = coalesce(icu_medical_30, 0)
+  )
+
+analysis_ds <- analysis_ds %>%
+  left_join(
+    cw_sid %>% select(PatientICN, PatientSID) %>% distinct() %>% collect(),
+    by = "PatientSID"
+  )
+
+analysis_ds %>% write_parquet("analysis_data_5_27_2026.parquet") 
+
+```
+```{r}
+
+# ── Step 1: Bandwidth selection on count_L ────────────────────────────────────
+# The bandwidth is a property of the running variable + density, not the outcome.
+# We use count_L (highest-variance outcome) so its MSE-optimal bw is conservative
+# for smoother outcomes. One pre-specified bandwidth avoids outcome-specific fishing.
+bw_sel <- rdbwselect(
+  y          = analysis_ds$count_M,
+  x          = analysis_ds$TEMPERATURE,
+  c          = cutoff,
+  covs       = cbind(analysis_ds$site, analysis_ds$hour, analysis_ds$weekday, analysis_ds$month, analysis_ds$year, analysis_ds$age_bin, analysis_ds$comorb_sum, analysis_ds$raceeth, analysis_ds$female, analysis_ds$provider_id),
+  p          = 1,
+  kernel     = "triangular",
+  masspoints = "adjust",
+  vce        = "hc1",
+  all = TRUE
+)
+print(summary(bw_sel))
+
+bw_mse <- bw_sel$bws[1,1] # ["h (left]
+
+bw_mse
+```
+
+```{r}
+cutoff <- 101
+
+# ── Outcome list ───────────────────────────────────────────────────────────────
+outcomes_s2 <- c(
+ # "count_L",
+  #"count_R",
+  #"count_M",
+  "admit"#, #"icu_any_30"
+)
+
+binary_outcomes <- c(
+  "admit"#, "icu_any_30"
+)
+# ── Provider conditions ───────────────────────────────────────────────────────
+prov_conds <- list(
+  list(label = "phys_pfe",  df = analysis_ds, pfe = TRUE)
+)
+
+ranges  <- list("97-105" = c(97, 105), "98-104" = c(98, 104),
+                "99-103" = c(99, 103), "100-102" = c(100, 102))
+kernels <- c("triangular")
+
+# Run all 544 conditions (order: outcome → provider → range → kernel
+total_runs <- length(outcomes_s2) * length(prov_conds) * length(ranges) * length(kernels)
+run_i <- 0L
+cat(sprintf("\nStarting %d runs (4 ranges", total_runs))
+
+rows <- list()
+for (oc in outcomes_s2) {
+  cat(sprintf("\n══ Outcome: %s ══\n", oc))
+  for (pc in prov_conds) {
+    cat(sprintf("  [Provider: %s]\n", pc$label))
+    y_col <- if (pc$pfe) paste0(oc, "_pfe") else oc
+    for (rng_name in names(ranges)) {
+      rng <- ranges[[rng_name]]
+      dat <- pc$df[pc$df$TEMPERATURE >= rng[1] & pc$df$TEMPERATURE <= rng[2], ]
+      # Always use raw (non-demeaned) outcome for mean denominator
+      in_bw_dat  <- dat[dat$TEMPERATURE >= cutoff - 0.56 & dat$TEMPERATURE <= cutoff + 0.56, ]
+      mean_in_bw <- mean(in_bw_dat[[oc]], na.rm = TRUE)
+      for (kern in kernels) {
+        run_i <- run_i + 1L
+        cat(sprintf("    [%3d/%d] range=%-9s  kernel=%-10s  n=%s  ...",
+                    run_i, total_runs, rng_name, kern,
+                    formatC(nrow(dat), format = "d", big.mark = ",")))
+        fit <- tryCatch(
+          rdrobust::rdrobust(
+            y = dat$admit, x = dat$TEMPERATURE, c = cutoff,
+            covs = cbind(dat$site, 
+                        dat$hour, 
+                        dat$weekday, 
+                        dat$month, 
+                        dat$year, 
+                        dat$age_bin,
+                        dat$comorb_sum, 
+                        dat$raceeth, 
+                        dat$female, 
+                        dat$provider_id),
+            h = NULL,
+            p = 1, 
+            kernel = kern, 
+            masspoints = "adjust", vce = "hc1"
+          ),
+          error = function(e) { cat("  FAILED\n"); NULL }
+        )
+        if (is.null(fit)) {
+          rows[[length(rows) + 1]] <- data.frame(
+            outcome = oc, provider_cond = pc$label, temp_range = rng_name,
+            kernel = kern, n = nrow(dat),
+            opt_bw = NA_real_, estimate = NA_real_, se = NA_real_,
+            ci_low = NA_real_, ci_high = NA_real_, p_value = NA_real_,
+            pct_change = NA_real_, pct_change_low = NA_real_, pct_change_high = NA_real_,
+            stringsAsFactors = FALSE)
+        } else {
+          bw  <- as.numeric(fit$bws["h", "left"])
+          est <- as.numeric(fit$coef[1])
+          se  <- as.numeric(fit$se[1])
+          cl  <- as.numeric(fit$ci[1, 1])
+          ch  <- as.numeric(fit$ci[1, 2])
+          pv  <- round(2 * (1 - pnorm(abs(est / se))), 4)
+          mk  <- function(x) if (!is.na(mean_in_bw) && mean_in_bw != 0) round(100 * x / mean_in_bw, 2) else NA_real_
+          pct    <- mk(est); pct_lo <- mk(cl); pct_hi <- mk(ch)
+          cat(sprintf("  BW=%.3f  est=%.4f  pct=%.2f%% [%.2f, %.2f]  p=%.4f%s\n",
+                      bw, est,
+                      ifelse(is.na(pct), NaN, pct),
+                      ifelse(is.na(pct_lo), NaN, pct_lo),
+                      ifelse(is.na(pct_hi), NaN, pct_hi),
+                      pv, if (!is.na(pv) && pv < 0.05) "  *" else ""))
+          rows[[length(rows) + 1]] <- data.frame(
+            outcome = oc, provider_cond = pc$label, temp_range = rng_name,
+            kernel = kern, n = nrow(dat),
+            opt_bw          = round(bw,  4),
+            estimate        = round(est, 4),
+            se              = round(se,  4),
+            ci_low          = round(cl,  4),
+            ci_high         = round(ch,  4),
+            p_value         = pv,
+            pct_change      = pct,
+            pct_change_low  = pct_lo,
+            pct_change_high = pct_hi,
+            stringsAsFactors = FALSE)
+        }
+      }
+    }
+  }
+}
+
+output <- do.call(rbind, rows)
+cat(sprintf("\n── Complete: %d models across %d outcomes ──\n", nrow(output), length(outcomes_s2)))
+print(output, row.names = FALSE)
+
+```
+
+
+```{r prepare labels and analytical dataset}
+df <- open_dataset("analysis_data_5_27_2026.parquet") %>% collect()
+
+# Key parameters
+cutoff = 101 # cutoff
+method = "rdrobust"  # method
+bw = 0.5589 # bandwidth
+
+# Binned age
+age_breaks <- c(-Inf, 25, seq(30, 90, by = 5), Inf)
+age_labels  <- c("<25", paste(seq(25, 85, by = 5), seq(29, 89, by = 5), sep = "-"), ">90")
+
+df <- df %>%
+  dplyr::mutate(age_bin = as.factor(cut(Age, breaks = age_breaks,
+                                        labels = age_labels, right = FALSE)))
+
+df$race_aian     <- as.integer(df$raceeth == "AMERICAN INDIAN OR ALASKA NATIVE")
+df$race_asian    <- as.integer(df$raceeth == "ASIAN")
+df$race_black    <- as.integer(df$raceeth == "BLACK OR AFRICAN AMERICAN")
+df$race_hispanic <- as.integer(df$raceeth == "HISPANIC")
+df$race_other    <- as.integer(df$raceeth == "OTHER")
+df$race_white    <- as.integer(df$raceeth == "WHITE")
+df$race_nonwhite <- as.integer(df$raceeth != "WHITE")
+
+# Label map for all outcomes
+label_map_defaults <- list(
+  count_L            = "Number of laboratory tests",
+  is_CBC             = "CBC, %",
+  is_Lactate         = "Lactate, %",
+  is_Blood_Culture   = "Blood culture, %",
+  is_UA              = "Urine test/urinalysis, %",
+  count_R            = "Number of radiology tests",
+  is_CT              = "CT scan, %",
+  is_MRI             = "MRI, %",
+  is_CT_MRI          = "CT or MRI, %",
+  count_M            = "Number of medications",
+  is_any_abx         = "Any antibiotic, %",
+  is_top3            = "Piperacillin/tazobactam, cefepime, or vancomycin, %",
+  is_acetaminophen   = "Acetaminophen, %",
+  is_sodium_chloride = "Saline, %",
+  is_ondansetron     = "Ondansetron, %",
+  is_prednisone      = "Prednisone, %",
+  admit              = "Admission rate, %",
+  dead30             = "Mortality, %",
+  icu_any_30         = "ICU stay, %"
+)
+
+```
+
+
+
+---
+
+# Table 1: Sample Characteristics
+
+```{r table1-run, cache=TRUE}
+table1_vars <- c(
+  "Age", "female", "male",
+  "race_nonwhite", "race_white", "race_aian", "race_asian",
+  "race_black", "race_hispanic", "race_other",
+  "comorb_sum", "days_inpatient"
+)
+
+table1_label_map <- list(
+  Age            = "Age",
+  female         = "Female, %",
+  male           = "Male, %",
+  race_nonwhite  = "Non-White, %",
+  race_white     = "White, %",
+  race_aian      = "American Indian or Alaska Native, %",
+  race_asian     = "Asian, %",
+  race_black     = "Black or African American, %",
+  race_hispanic  = "Hispanic, %",
+  race_other     = "Other race not specified, %",
+  comorb_sum     = "Elixhauser Score",
+  days_inpatient = "Number of inpatient care days, prior year"
+)
+```
+```{r}
+# Aggregate counts
+table1_agg <- df %>%
+  mutate(
+    trunc = if_else(TEMPERATURE >= 100 & TEMPERATURE <= 102, 1, 0),
+    within = if_else(TEMPERATURE >= 100.5 & TEMPERATURE <= 101.4, 1, 0),
+    below  = if_else(TEMPERATURE >= 100.5 & TEMPERATURE <= 100.9, 1, 0),
+    above  = if_else(TEMPERATURE >= 101.0 & TEMPERATURE <= 101.4, 1, 0)
+  )
+
+agg_full_97_105   <- table1_agg %>% mutate(Sample = "Full")          %>% group_by(Sample)
+agg_full_100_102   <- table1_agg %>% filter(trunc == 1) %>% mutate(Sample = "100-102") %>% group_by(Sample)
+agg_within <- table1_agg %>% filter(within == 1) %>% mutate(Sample = "Within bandwidth") %>% group_by(Sample)
+agg_below  <- table1_agg %>% filter(below  == 1) %>% mutate(Sample = "Below threshold")  %>% group_by(Sample)
+agg_above  <- table1_agg %>% filter(above  == 1) %>% mutate(Sample = "Above threshold")  %>% group_by(Sample)
+```
+
+```{r}
+summarise_group <- function(g) {
+  g %>%
+    dplyr::summarize(
+      Visits    = formatC(n(),                     format = "d", big.mark = ","),
+      Patients  = formatC(n_distinct(PatientICN),  format = "d", big.mark = ","),
+      Providers = formatC(n_distinct(provider_id), format = "d", big.mark = ","),
+      Sites     = n_distinct(site),
+      .groups = "drop"
+    )
+}
+
+table1_counts <- rbind(
+  summarise_group(agg_full_97_105),
+  summarise_group(agg_full_100_102),
+  summarise_group(agg_within),
+  summarise_group(agg_below),
+  summarise_group(agg_above)
+)
+
+# Run RD models for balance test characteristics
+table1_results <- run_outcome_batch(
+  df = df, outcomes = table1_vars,
+  cutoff = cutoff, bw = bw, model = "TIME_PROVIDER",
+  covs_label = "sta3n_time_provider", method = method
+)
+
+continuous_vars <- c("Age", "Elixhauser Score", "Number of inpatient care days, prior year")
+
+table1_results <- table1_results %>%
+  dplyr::mutate(
+    outcome = dplyr::if_else(outcome %in% names(table1_label_map),
+                             unlist(table1_label_map[outcome]), outcome)
+  ) %>%
+  dplyr::mutate(
+    total_97_105  = if_else(outcome %in% continuous_vars,
+                         sprintf("%.2f (%.2f)", mean_total, sd_total),
+                         sprintf("%.1f%%", mean_total * 100)),
+    total_100_102  = if_else(outcome %in% continuous_vars,
+                         sprintf("%.2f (%.2f)", mean_narrow, sd_narrow),
+                         sprintf("%.1f%%", mean_narrow * 100)),
+    within_fmt = if_else(outcome %in% continuous_vars,
+                         sprintf("%.2f (%.2f)", mean_in_bw, sd_in_bw),
+                         sprintf("%.1f%%", mean_in_bw * 100)),
+    below_fmt  = if_else(outcome %in% continuous_vars,
+                         sprintf("%.2f (%.2f)", mean_below_cutoff, sd_below_cutoff),
+                         sprintf("%.1f%%", mean_below_cutoff * 100)),
+    above_fmt  = if_else(outcome %in% continuous_vars,
+                         sprintf("%.2f (%.2f)", mean_at_or_above_cutoff, sd_at_or_above_cutoff),
+                         sprintf("%.1f%%", mean_at_or_above_cutoff * 100))
+  )
+
+```
+```{r}
+table1_final <- table1_results %>%
+  filter(outcome %in% c("Age", "Female, %", "Male, %", "Non-White, %",
+                        "White, %", "Elixhauser Score",
+                        "Number of inpatient care days, prior year")) %>%
+  transmute(
+    Characteristic  = outcome,
+    `Total (97-105 F)`                  = total_97_105,
+    `Total (100-102 F)`                  = total_100_102,
+
+    `Within bandwidth`         = within_fmt,
+    `Below threshold`          = below_fmt,
+    `Above threshold`           = above_fmt,
+    `Estimate [95% CI]`                      = paste0(
+      ifelse(is.na(estimate), "", sprintf("%.2f", estimate)),
+      ifelse(is.na(ci_low) | is.na(ci_high), "",
+             paste0(" [", sprintf("%.2f", ci_low), ", ",
+                    sprintf("%.2f", ci_high), "]"))
+    ),
+    `% Change Relative to Mean`              = ifelse(
+      is.na(pct_change), "", sprintf("%.2f%%", pct_change))
+  )
+
+write.csv(table1_final, file = file.path(output_dir, "table1_sample_characteristics.csv"),
+          row.names = FALSE)
+
+
+#openxlsx::write.xlsx(table1_final,
+#                     file = file.path(output_dir, #"table1_sample_characteristics.xlsx"),
+#                     overwrite = TRUE)
+```
+
+```{r table1-display}
+table1_counts
+
+.t1_n_total  <- formatC(table1_results$n_total[1],              format = "d", big.mark = ",")
+.t1_n_narrow <- formatC(table1_results$n_narrow[1],             format = "d", big.mark = ",")
+.t1_n_in_bw  <- formatC(table1_results$n_in_bw[1],              format = "d", big.mark = ",")
+.t1_n_below  <- formatC(table1_results$n_below_cutoff[1],       format = "d", big.mark = ",")
+.t1_n_above  <- formatC(table1_results$n_at_or_above_cutoff[1], format = "d", big.mark = ",")
+
+kableExtra::kbl(
+  table1_final,
+  booktabs  = TRUE,
+  linesep   = "",
+  align     = c("l", "r", "r", "r", "r", "r", "r", "r"),
+  caption   = NULL,
+  col.names = c(
+    "Characteristic",
+    paste0("Full sample (97-105\u00B0F)\n(n = ", .t1_n_total,  ")"),
+    paste0("100-102\u00B0F\n(n = ",              .t1_n_narrow, ")"),
+    paste0("Within bandwidth\n(n = ",            .t1_n_in_bw,  ")"),
+    paste0("Below threshold\n(n = ",             .t1_n_below,  ")"),
+    paste0("Above threshold\n(n = ",             .t1_n_above,  ")"),
+    "Estimate\n[95% CI]",
+    "% Change\nRelative to Mean")
+) %>%
+  kableExtra::kable_styling(
+    latex_options = c("hold_position", "scale_down"),
+    full_width    = FALSE,
+    font_size     = 10
+  ) %>%
+  kableExtra::column_spec(1, width = "8em")
+```
+
+*Note: Continuous variables reported as mean (SD); binary indicators reported as percent. Estimates are regression discontinuity coefficients from a local linear regression with a 0.56°F bandwidth and site and time fixed effects. 95% confidence intervals use heteroskedasticity-robust standard errors. The threshold is 101°F.*
+
+---
+
+# Figure 1: Distribution of Patient Visits by Temperature
+
+```{r fig1-histogram, fig.width=8, fig.height=4, fig.cap="Figure 1"}
+hist_data <- df %>%
+  dplyr::filter(!is.na(TEMPERATURE) & TEMPERATURE >= 100 & TEMPERATURE <= 102) %>%
+  dplyr::count(temp_bin = round(TEMPERATURE, 1)) %>%
+  dplyr::arrange(temp_bin)
+
+write.csv(hist_data,
+          file = file.path(data_dir, "fig1_histogram_data.csv"),
+          row.names = FALSE)
+
+red_palette <- RColorBrewer::brewer.pal(5, "Reds")
+
+p_hist <- ggplot2::ggplot(hist_data, ggplot2::aes(x = temp_bin, y = n)) +
+  ggplot2::annotate("rect",
+                    xmin = cutoff - bw, xmax = cutoff + bw,
+                    ymin = -Inf, ymax = Inf,
+                    fill = "grey80", alpha = 0.4) +
+  ggplot2::geom_col(fill = "grey40", alpha = 0.85, width = 0.09) +
+  ggplot2::geom_vline(xintercept = cutoff,
+                      linetype = "dashed", color = "black", linewidth = 0.8) +
+  ggplot2::scale_x_continuous(
+    breaks = seq(100.0, 102.0, by = 0.2),
+    labels = function(x) sprintf("%.1f", x)
+  ) +
+  ggplot2::scale_y_continuous(labels = scales::comma) +
+  ggplot2::labs(x = "Temperature (\u00B0F)", y = "Number of visits") +
+  theme_science(base_size = 9)
+
+p_hist
+
+ggsave(file.path(output_dir, "fig1_histogram.png"), p_hist,
+       height = 4, width = 8, dpi = 300)
+```
+
+
+---
+```{r}
+df <- df %>% filter(TEMPERATURE >= 100 & TEMPERATURE <= 102)
+```
+
+---
+
+# Figure 2: Baseline Patient Characteristics and Falsification Test
+
+```{r fig2-balance, fig.width=10, fig.height=8, fig.cap="Figure 2", cache=TRUE}
+grey_palette <- RColorBrewer::brewer.pal(5, "Greys")
+
+fig2_A <- rd_panel_fig2(
+  outcomes    = c("Age"),
+  labels      = c(Age = "Age"),
+  fillcolor   = grey_palette[[2]],
+  panel_label = "A. Age, years",
+  ylow = 40, yhigh = 80
+)
+
+fig2_B <- rd_panel_fig2(
+  outcomes    = c("female"),
+  labels      = c(female = "% Female"),
+  fillcolor   = grey_palette[[3]],
+  panel_label = "B. Female",
+  ylow = 0.05, yhigh = 0.15
+)
+
+fig2_C <- rd_panel_fig2(
+  outcomes    = c("non_white"),
+  labels      = c(non_white = "% Non-White"),
+  fillcolor   = grey_palette[[4]],
+  panel_label = "C. Non-White",
+  ylow = 0.2, yhigh = 0.6
+)
+
+fig2_D <- rd_panel_fig2(
+  outcomes    = c("comorb_sum"),
+  labels      = c(comorb_sum = "Elixhauser Score"),
+  fillcolor   = grey_palette[[5]],
+  panel_label = "D. Elixhauser Score",
+  ylow = 2, yhigh = 5
+)
+
+fig2_E <- rd_panel_fig2(
+  outcomes    = c("days_inpatient"),
+  labels      = c(days_inpatient = "Days"),
+  fillcolor   = "grey40",
+  panel_label = "E. Inpatient care days, prior year",
+  ylow = 8, yhigh = 16
+)
+
+blank_panel <- patchwork::plot_spacer()
+
+fig2_combined <- (fig2_A | fig2_B ) / (fig2_C| fig2_D) /(fig2_E | blank_panel)
+
+fig2_combined_horizontal <- (fig2_A | fig2_B  | fig2_C )/ (fig2_D | fig2_E | blank_panel)
+
+fig2_combined
+
+ggsave(file.path(output_dir, "fig2_balance_tests.png"), fig2_combined,
+       height = 10, width = 8, dpi = 300)
+
+ggsave(file.path(output_dir, "fig2_balance_tests_horiz.png"), fig2_combined_horizontal,
+       height = 8, width = 10, dpi = 300)
+```
+
+---
+
+# Figure 3: Care Outcomes
+
+```{r fig3-care-outcomes, fig.width=7, fig.height=7, fig.cap="Figure 3", cache=TRUE}
+red_palette  <- RColorBrewer::brewer.pal(5, "Reds")
+
+fig3_A <- rd_panel(
+  outcomes    = c("count_L"),
+  labels      = c(count_L = ""),
+  colors      = c(count_L = red_palette[[4]]),
+  panel_label = "A. Number of laboratory tests",
+  ylow = 5, yhigh = 10
+)
+
+fig3_B <- rd_panel(
+  outcomes    = c("count_R"),
+  labels      = c(count_R = ""),
+  colors      = c(count_R = red_palette[[3]]),
+  panel_label = "B. Number of radiology tests",
+  ylow = 0.75, yhigh = 1.5
+)
+
+fig3_C <- rd_panel(
+  outcomes    = c("count_M"),
+  labels      = c(count_M = ""),
+  colors      = c(count_M = red_palette[[3]]),
+  panel_label = "C. Number of medications",
+  ylow = 2, yhigh = 4
+)
+
+fig3_D <- rd_panel(
+  outcomes    = c("admit"),
+  labels      = c(admit = ""),
+  colors      = c(admit = red_palette[[5]]),
+  panel_label = "D. Admission rate",
+  ylow = 0.3, yhigh = 0.65
+)
+
+fig3_combined <- ( fig3_A | fig3_B) / ( fig3_C| fig3_D)
+fig3_combined_horizontal <- ( fig3_A | fig3_B | fig3_C | fig3_D)
+
+fig3_combined
+
+ggsave(file.path(output_dir, "fig3_care_outcomes.png"), fig3_combined,
+       height = 7, width = 7, dpi = 300)
+
+ggsave(file.path(output_dir, "fig3_care_outcomes_horiz.png"), fig3_combined_horizontal,
+       height = 3, width = 10, dpi = 300)
+```
+
+---
+
+# Figure 4: Select Laboratory Tests
+
+```{r fig4-labs, fig.width=7, fig.height=7, fig.cap="Figure 4", cache=TRUE}
+green_palette <- RColorBrewer::brewer.pal(6, "Greens")
+
+fig4_A <- rd_panel(
+  outcomes    = c("is_CBC"),
+  labels      = c(is_CBC = ""),
+  colors      = c(is_CBC = green_palette[[3]]),
+  panel_label = "A. CBC",
+  ylow = 0.6, yhigh = 0.85
+)
+
+fig4_B <- rd_panel(
+  outcomes    = c("is_Lactate"),
+  labels      = c(is_Lactate = ""),
+  colors      = c(is_Lactate = green_palette[[4]]),
+  panel_label = "B. Lactate",
+  ylow = 0.2, yhigh = 0.5
+)
+
+fig4_C <- rd_panel(
+  outcomes    = c("is_Blood_Culture"),
+  labels      = c(is_Blood_Culture = ""),
+  colors      = c(is_Blood_Culture = green_palette[[5]]),
+  panel_label = "C. Blood culture",
+  ylow = 0.30, yhigh = 0.70
+)
+
+fig4_D <- rd_panel(
+  outcomes    = c("is_UA"),
+  labels      = c(is_UA = ""),
+  colors      = c(is_UA = green_palette[[6]]),
+  panel_label = "D. Urine culture/urinalysis",
+  ylow = 0.30, yhigh = 0.70
+)
+
+fig4_combined <- (fig4_A | fig4_B) / (fig4_C | fig4_D)
+fig4_combined_horizontal <- (fig4_A | fig4_B | fig4_C | fig4_D)
+
+#fig4_combined_horizontal
+
+fig4_combined
+
+ggsave(file.path(output_dir, "fig4_laboratory_tests.png"), fig4_combined,
+       height = 7, width = 7, dpi = 300)
+
+ggsave(file.path(output_dir, "fig4_laboratory_tests_horiz.png"), fig4_combined_horizontal,
+       height = 3, width = 10, dpi = 300)
+```
+
+---
+
+# Figure 5: Antibiotics
+
+```{r fig5-antibiotics, fig.width=7, fig.height=4, fig.cap="Figure 5", cache=TRUE}
+purple_palette <- RColorBrewer::brewer.pal(6, "Purples")
+
+fig5_A <- rd_panel(
+  outcomes    = c("is_any_abx"),
+  labels      = c(is_any_abx = ""),
+  colors      = c(is_any_abx = purple_palette[[3]]),
+  panel_label = "A. Any antibiotic",
+  ylow = 0.25, yhigh = 0.6
+)
+
+fig5_B <- rd_panel(
+  outcomes    = c("is_top3"),
+  labels      = c(is_top3 = ""),
+  colors      = c(is_top3 = purple_palette[[5]]),
+  panel_label = "B. Piperacillin/tazobactam, cefepime, or vancomycin",
+  ylow = 0.05, yhigh = 0.25
+)
+
+fig5_combined <- (fig5_A ) / (fig5_B )
+fig5_combined_horizontal <- (fig5_A  | fig5_B )
+
+fig5_combined_horizontal
+
+ggsave(file.path(output_dir, "fig5_antibiotics.png"), fig5_combined,
+       height = 7, width = 4, dpi = 300)
+
+ggsave(file.path(output_dir, "fig5_antibiotics_horiz.png"), fig5_combined_horizontal,
+       height = 4, width = 7, dpi = 300)
+```
+
+---
+
+# Figure 6: Other Select Treatments
+
+```{r fig6-other-treatments, fig.width=10, fig.height=4, fig.cap="Figure 6", cache=TRUE}
+blue_palette <- RColorBrewer::brewer.pal(6, "Blues")
+
+fig6_A <- rd_panel(
+  outcomes    = c("is_acetaminophen"),
+  labels      = c(is_acetaminophen = ""),
+  colors      = c(is_acetaminophen = blue_palette[[3]]),
+  panel_label = "A. Acetaminophen",
+  ylow = 0.1, yhigh = 0.5
+)
+
+fig6_B <- rd_panel(
+  outcomes    = c("is_sodium_chloride"),
+  labels      = c(is_sodium_chloride = ""),
+  colors      = c(is_sodium_chloride = blue_palette[[4]]),
+  panel_label = "B. Saline",
+  ylow = 0.2, yhigh = 0.5
+)
+
+fig6_C <- rd_panel(
+  outcomes    = c("is_prednisone"),
+  labels      = c(is_prednisone = ""),
+  colors      = c(is_prednisone = blue_palette[[5]]),
+  panel_label = "C. Prednisone",
+  ylow = 0.01, yhigh = 0.05
+)
+
+fig6_D <- rd_panel(
+  outcomes    = c("is_ondansetron"),
+  labels      = c(is_ondansetron = ""),
+  colors      = c(is_ondansetron = blue_palette[[5]]),
+  panel_label = "D. Ondansetron",
+  ylow = 0.01, yhigh = 0.15
+)
+
+fig6_combined <- fig6_A / fig6_B | fig6_C / fig6_D
+fig6_combined_horiz <- (fig6_A | fig6_B | fig6_C | fig6_D
+                        )
+fig6_combined_horiz
+
+ggsave(file.path(output_dir, "fig6_other_treatments.png"), fig6_combined,
+       height = 7, width = 7, dpi = 300)
+
+ggsave(file.path(output_dir, "fig6_other_treatments_horiz.png"), fig6_combined_horiz,
+       height = 3, width = 10, dpi = 300)
+```
+
+---
+
+# Figure 7: Health Outcomes
+
+```{r fig7-health, fig.width=7, fig.height=4, fig.cap="Figure 7", cache=TRUE}
+orange_palette <- RColorBrewer::brewer.pal(6, "Oranges")
+
+fig7_A <- rd_panel(
+  outcomes    = c("dead30"),
+  labels      = c(dead30 = ""),
+  colors      = c(dead30 = orange_palette[[4]]),
+  panel_label = "A. Mortality",
+  ylow = 0, yhigh = 0.05
+)
+
+fig7_B <- rd_panel(
+  outcomes    = c("icu_any_30"),
+  labels      = c(icu_any_30 = ""),
+  colors      = c(icu_any_30 = orange_palette[[5]]),
+  panel_label = "B. ICU stay",
+  ylow = 0, yhigh = 0.15
+)
+
+fig7_combined <- fig7_A / fig7_B
+fig7_combined_horiz <- (fig7_A | fig7_B)
+
+#fig7_combined
+
+ggsave(file.path(output_dir, "fig7_health_outcomes.png"), fig7_combined,
+       height = 7, width = 4, dpi = 300)
+
+ggsave(file.path(output_dir, "fig7_health_outcomes_horiz.png"), fig7_combined_horiz,
+       height = 4, width = 7, dpi = 300)
+```
+
+---
+
+# Table 2: Care is_ondasetron
+
+```{r table2-run, cache=TRUE}
+# Scale proportions to percentages for tabular display
+df_pct <- df %>%
+  mutate(
+    admit              = admit              * 100,
+    is_any_abx         = is_any_abx         * 100,
+    is_top3            = is_top3            * 100,
+    is_sodium_chloride = is_sodium_chloride * 100,
+    is_acetaminophen   = is_acetaminophen   * 100,
+    is_ondansetron      = is_ondansetron    * 100,
+    is_prednisone      = is_prednisone      * 100,
+    is_Blood_Culture   = is_Blood_Culture   * 100,
+    is_CBC             = is_CBC             * 100,
+    is_Lactate         = is_Lactate         * 100,
+    is_UA              = is_UA              * 100,
+    is_MRI             = is_MRI             * 100,
+    is_CT              = is_CT              * 100,
+    is_CT_MRI          = is_CT_MRI          * 100,
+    dead30             = dead30             * 100,
+    icu_any_30         = icu_any_30         * 100
+  )
+```
+
+```{r}
+care_outcomes_ordered <- c(
+  "count_L", "is_CBC", "is_Lactate", "is_Blood_Culture", "is_UA",
+  "count_R", "is_CT", "is_MRI", "is_CT_MRI",
+  "count_M", "is_any_abx", "is_top3",
+  "is_acetaminophen", "is_sodium_chloride", "is_prednisone", "is_ondansetron",
+  "admit"
+)
+
+table2_results <- run_outcome_batch(
+  df         = df_pct,
+  outcomes   = care_outcomes_ordered,
+  cutoff     = cutoff,
+  bw         = bw,
+  model      = "DEMO_TIME_PROVIDER",
+  covs_label = "sta3n_time_demo_provider",
+  method     = method
+)
+```
+```{r}
+table2_final <- table2_results %>%
+  mutate(
+    outcome_label = ifelse(outcome %in% names(label_map_defaults),
+                           unlist(label_map_defaults[outcome]), outcome),
+    est_ci        = sprintf("%.2f (%.2f, %.2f)", estimate, ci_low, ci_high)
+  ) %>%
+  transmute(
+    Outcome                     = outcome_label,
+    `Mean within bandwidth`     = sprintf("%.2f", mean_in_bw),
+    `Mean below threshold`      = sprintf("%.2f", mean_below_cutoff),
+    `Mean above threshold`      = sprintf("%.2f", mean_at_or_above_cutoff),
+    `Estimate (95% CI)`         = est_ci,
+    `% Change relative to mean` = sprintf("%.2f", pct_change),
+    `p-value`                   = sprintf("%.3f", p_value)
+  )
+```
+```{r}
+write.csv(table2_final,
+          file = file.path(data_dir, "table2_care_outcomes.csv"),
+          row.names = FALSE)
+openxlsx::write.xlsx(table2_final,
+                     file = file.path(output_dir, "table2_care_outcomes.xlsx"),
+                     overwrite = TRUE)
+```
+
+```{r table2-display}
+kableExtra::kbl(
+  table2_final,
+  booktabs  = TRUE,
+  linesep   = "",
+  align     = c("l", "r", "r", "r", "r", "r", "r"),
+  caption   = NULL,
+  col.names = c(
+    "Outcome",
+    paste0("Mean within bandwidth\n(n = ", formatC(table2_results$n_in_bw[1],              format = "d", big.mark = ","), ")"),
+    paste0("Mean below threshold\n(n = ",  formatC(table2_results$n_below_cutoff[1],       format = "d", big.mark = ","), ")"),
+    paste0("Mean above threshold\n(n = ",  formatC(table2_results$n_at_or_above_cutoff[1], format = "d", big.mark = ","), ")"),
+    "Estimate\n(95% CI)",
+    "% Change\nrelative to mean",
+    "p-value")
+) %>%
+  kableExtra::kable_styling(
+    latex_options = c("hold_position", "scale_down"),
+    full_width    = FALSE,
+    font_size     = 10
+  ) %>%
+  kableExtra::pack_rows("Laboratory tests",     1,  5) %>%
+  kableExtra::pack_rows("Radiology imaging",    6,  9) %>%
+  kableExtra::pack_rows("Medications",         10, 16) %>%
+  kableExtra::pack_rows("Hospital admission",  17, 17)
+```
+
+*Note: Estimates multiplied by 100 for binary outcomes (percentage points). All models use a 0.56°F bandwidth with site, time, and demographic fixed effects. Confidence intervals use heteroskedasticity-robust standard errors.*
+
+---
+
+# Table 3: Health Outcomes
+
+```{r table3-run, cache=TRUE}
+health_outcomes_ordered <- c("dead30", "icu_any_30")
+
+table3_results <- run_outcome_batch(
+  df         = df_pct,
+  outcomes   = health_outcomes_ordered,
+  cutoff     = cutoff,
+  bw         = bw,
+  model      = "DEMO_TIME_PROVIDER",
+  covs_label = "sta3n_time_demo_provider",
+  method     = method
+)
+
+table3_final <- table3_results %>%
+  mutate(
+    outcome_label = ifelse(outcome %in% names(label_map_defaults),
+                           unlist(label_map_defaults[outcome]), outcome),
+    est_ci        = sprintf("%.2f (%.2f, %.2f)", estimate, ci_low, ci_high)
+  ) %>%
+  transmute(
+    Outcome                     = outcome_label,
+    `Mean within bandwidth`     = sprintf("%.2f", mean_in_bw),
+    `Mean below threshold`      = sprintf("%.2f", mean_below_cutoff),
+    `Mean above threshold`      = sprintf("%.2f", mean_at_or_above_cutoff),
+    `Estimate (95% CI)`         = est_ci,
+    `% Change relative to mean` = sprintf("%.2f", pct_change),
+    `p-value`                   = sprintf("%.3f", p_value)
+  )
+
+write.csv(table3_final,
+          file = file.path(data_dir, "table3_health_outcomes.csv"),
+          row.names = FALSE)
+openxlsx::write.xlsx(table3_final,
+                     file = file.path(output_dir, "table3_health_outcomes.xlsx"),
+                     overwrite = TRUE)
+```
+
+```{r table3-display}
+kableExtra::kbl(
+  table3_final,
+  booktabs  = TRUE,
+  linesep   = "",
+  align     = c("l", "r", "r", "r", "r", "r", "r"),
+  caption   = NULL,
+  col.names = c(
+    "Outcome",
+    paste0("Mean within bandwidth\n(n = ", formatC(table3_results$n_in_bw[1],              format = "d", big.mark = ","), ")"),
+    paste0("Mean below threshold\n(n = ",  formatC(table3_results$n_below_cutoff[1],       format = "d", big.mark = ","), ")"),
+    paste0("Mean above threshold\n(n = ",  formatC(table3_results$n_at_or_above_cutoff[1], format = "d", big.mark = ","), ")"),
+    "Estimate\n(95% CI)",
+    "% Change\nrelative to mean",
+    "p-value")
+) %>%
+  kableExtra::kable_styling(
+    latex_options = c("hold_position"),
+    full_width    = FALSE,
+    font_size     = 10
+  )
+```
+
+*Note: Estimates are in percentage points. Models use a 0.56°F bandwidth with site, time, and demographic fixed effects. Confidence intervals use heteroskedasticity-robust standard errors.*
+
+---
+
+# Appendix
+
+## Appendix Figure S1: Analysis across Subgroups of Patients
+
+```{r appfig-s1-subgroups-run, cache=TRUE}
+subgroup_outcomes <- c("count_L", "count_R", "count_M", "admit")
+
+# Overall
+appfig_s1_overall <- run_outcome_batch(
+  df = df_pct, outcomes = subgroup_outcomes, cutoff = cutoff, bw = bw,
+  model = "DEMO_TIME_PROVIDER", covs_label = "sta3n_time_demo_provider", method = method
+) %>%
+  transmute(Characteristic = "Overall", Subgroup = "Overall", outcome,
+            n_below = formatC(n_below_cutoff,       format = "d", big.mark = ","),
+            n_above = formatC(n_at_or_above_cutoff, format = "d", big.mark = ","),
+            estimate, ci_low, ci_high, p_value)
+
+make_header_row <- function(label) {
+  data.frame(Characteristic = label, Subgroup = label, outcome = NA,
+             n_below = NA, n_above = NA, estimate = NA,
+             ci_low = NA, ci_high = NA, p_value = NA,
+             stringsAsFactors = FALSE)
+}
+
+run_subgroup <- function(filter_expr, char_label, subgroup_label) {
+  run_outcome_batch(
+    df = df_pct %>% filter({{ filter_expr }}),
+    outcomes = subgroup_outcomes, cutoff = cutoff, bw = bw,
+    model = "DEMO_TIME", covs_label = "sta3n_time_demo", method = method
+  ) %>%
+    transmute(Characteristic = char_label, Subgroup = subgroup_label, outcome,
+              n_below = formatC(n_below_cutoff,       format = "d", big.mark = ","),
+              n_above = formatC(n_at_or_above_cutoff, format = "d", big.mark = ","),
+              estimate, ci_low, ci_high, p_value)
+}
+
+appfig_s1_table <- dplyr::bind_rows(
+  appfig_s1_overall,
+  make_header_row("Sex"),
+  run_subgroup(female == 0, "Sex", "Male"),
+  run_subgroup(female == 1, "Sex", "Female"),
+  make_header_row("Age"),
+  run_subgroup(Age < 65,   "Age", "Below 65"),
+  run_subgroup(Age >= 65,  "Age", "65 and above"),
+  make_header_row("Race/Ethnicity"),
+  run_subgroup(raceeth == "WHITE", "Race/Ethnicity", "White"),
+  run_subgroup(raceeth != "WHITE", "Race/Ethnicity", "Non-White"),
+  make_header_row("Elixhauser Score"),
+  run_subgroup(comorb_sum < 3,  "Elixhauser Score", "Fewer than 3"),
+  run_subgroup(comorb_sum >= 3, "Elixhauser Score", "3 or more")
+)
+
+write.csv(appfig_s1_table,
+          file = file.path(data_dir, "fig_s1_subgroup_forest_data.csv"),
+          row.names = FALSE)
+```
+
+```{r appfig-s1-subgroups-plot, fig.width=8, fig.height=6, fig.cap="Appendix Figure S1"}
+appfig_s1_forest <- build_aligned_forest(
+  subgroup_table = appfig_s1_table,
+  outcomes_list  = list(
+    count_L = "Number of\nlaboratory tests",
+    count_R = "Number of\nradiology tests",
+    count_M = "Number of\nmedications",
+    admit   = "Admission\nrate"
+  ),
+  file_path  = file.path(output_dir, "fig_s1_subgroup_forest.png"),
+  fig_width  = 18.4,
+  fig_height = 10
+)
+appfig_s1_forest
+```
+
+---
+
+```{r sta3n-visn-xw, include = F, eval = F}
+visnPre2015 <- tbl(con_cdw, in_schema('Dim', 'Sta3n')) %>%
+  transmute(site = Sta3n, VISN = VISNPreFY15, visn_date = "2011-01-01") %>%
+  distinct() %>% collect()
+
+visn2016 <- tbl(con_cdw, in_schema('Dim', 'Sta3n')) %>%
+  transmute(site = Sta3n, VISN = VISNFY16, visn_date = "2015-10-01") %>%
+  distinct() %>% collect()
+
+visn2017 <- tbl(con_cdw, in_schema('Dim', 'Sta3n')) %>%
+  transmute(site = Sta3n, VISN = VISNFY17, visn_date = "2016-10-01") %>%
+  distinct() %>% collect()
+
+sta3n_visn_xw <- rbind.data.frame(visnPre2015, visn2016, visn2017) %>%
+  mutate(visn_date = lubridate::ymd(visn_date))
+```
+
+## Appendix Figure S2: Analysis across VA Regions
+
+```{r appfig-s2-visn-run, cache=TRUE}
+# Build Sta3n → VISN crosswalk
+sta3n_visn_xw <- open_dataset("sta3n_visn_xw.parquet") %>% collect()
+
+setDT(sta3n_visn_xw)
+setDT(df)
+
+sta3n_visn_xw[, site := as.character(site)]
+df[, site  := as.character(site)]
+setkey(sta3n_visn_xw, site, visn_date)
+setkey(df, site)
+
+df_visn <- sta3n_visn_xw[df, on = "site", allow.cartesian = TRUE][
+  PatientArrivalDateTime >= visn_date
+][
+  order(visn_date), .SD[1], by = EDISLogSID
+]
+
+df_visn <- df_visn %>%
+  dplyr::mutate(age_bin = as.factor(cut(Age, breaks = age_breaks,
+                                        labels = age_labels, right = FALSE))) %>%
+  as.data.frame()
+df_visn$site <- as.factor(df_visn$site)
+
+# Scale admission rate for VISN data
+df_visn <- df_visn %>% mutate(admit = admit * 100)
+
+visn_outcomes <- c("count_L", "count_R", "count_M", "admit")
+
+appfig_s2_overall <- run_outcome_batch(
+  df = df_visn, outcomes = visn_outcomes, cutoff = cutoff, bw = bw,
+  model = "DEMO_TIME_PROVIDER", covs_label = "sta3n_time_demo_provider", method = method
+) %>%
+  transmute(Characteristic = "Overall", Subgroup = "Overall", outcome,
+            n_below = formatC(n_below_cutoff,       format = "d", big.mark = ","),
+            n_above = formatC(n_at_or_above_cutoff, format = "d", big.mark = ","),
+            estimate, ci_low, ci_high, p_value)
+
+visn_header_row <- data.frame(
+  Characteristic = "VISN", Subgroup = "VISN", outcome = NA,
+  n_below = NA, n_above = NA, estimate = NA,
+  ci_low = NA, ci_high = NA, p_value = NA,
+  stringsAsFactors = FALSE
+)
+
+visn_ids <- c(1:12, 15:23)
+appfig_s2_visn_list <- lapply(visn_ids, function(v) {
+  run_outcome_batch(
+    df = df_visn %>% filter(VISN == v),
+    outcomes = visn_outcomes, cutoff = cutoff, bw = bw,
+    model = "DEMO_TIME", covs_label = "sta3n_time_demo", method = method
+  ) %>%
+    transmute(Characteristic = "VISN", Subgroup = sprintf("%02d", as.integer(v)), outcome,
+              n_below = formatC(n_below_cutoff,       format = "d", big.mark = ","),
+              n_above = formatC(n_at_or_above_cutoff, format = "d", big.mark = ","),
+              estimate, ci_low, ci_high, p_value)
+})
+
+appfig_s2_table <- dplyr::bind_rows(appfig_s2_overall, visn_header_row,
+                               dplyr::bind_rows(appfig_s2_visn_list))
+
+write.csv(appfig_s2_table,
+          file = file.path(data_dir, "fig_s2_visn_forest_data.csv"),
+          row.names = FALSE)
+```
+
+```{r appfig-s2-visn-plot, fig.cap="Appendix Figure S2"}
+appfig_s2_forest <- build_aligned_forest(
+  subgroup_table = appfig_s2_table,
+  outcomes_list  = list(
+    count_L = "Number of\nlaboratory tests",
+    count_R = "Number of\nradiology tests",
+    count_M = "Number of\nmedications",
+    admit   = "Admission\nrate"
+  ),
+  file_path  = file.path(output_dir, "fig_s2_visn_forest.png"),
+  fig_width  = 42,
+  fig_height = 18
+)
+appfig_s2_forest
+```
+
+---
+
+## Appendix Table S1: Alternative Bandwidths
+
+```{r apptable-s1-run, cache=TRUE, eval = T}
+bw_outcomes <- c(
+  "count_L", "is_CBC", "is_Lactate", "is_Blood_Culture", "is_UA",
+  "count_R", "is_CT",
+  "count_M", "is_any_abx", "is_top3",
+  "is_acetaminophen", "is_sodium_chloride", "is_prednisone", "is_ondansetron",
+  "admit",
+  "dead30", "icu_any_30"
+)
+
+bw_grid <- c(0.31, 0.41, 0.51, 0.61, 0.71, 0.81, 0.91, 1.01)
+```
+```{r, cache=TRUE, eval = F}
+bw_sensitivity_results <- purrr::map_dfr(bw_grid, function(b) {
+  run_outcome_batch(
+    df         = df_pct,
+    outcomes   = bw_outcomes,
+    cutoff     = cutoff,
+    bw         = b,
+    model      = "DEMO_TIME_PROVIDER",
+    covs_label = "sta3n_time_demo_provider",
+    method     = method
+  ) %>% dplyr::mutate(bandwidth = b)
+})
+
+write.csv(bw_sensitivity_results,
+          file = file.path(data_dir, "results_bandwidth_sensitivity.csv"),
+          row.names = FALSE)
+
+bw_sensitivity_results <- bw_sensitivity_results %>%
+  dplyr::mutate(
+    outcome_label = ifelse(outcome %in% names(label_map_defaults),
+                           unlist(label_map_defaults[outcome]), outcome),
+    est_fmt       = sprintf("%.2f\n(%.2f, %.2f)", estimate, ci_low, ci_high)
+  )
+
+write.csv(bw_sensitivity_results,
+          file = file.path(data_dir, "table_s1_bw_sensitivity.csv"),
+          row.names = FALSE)
+
+# Wide table: outcomes as rows, bandwidths as columns
+apptable1 <- bw_sensitivity_results %>%
+  dplyr::select(outcome, outcome_label, bandwidth, est_fmt) %>%
+  tidyr::pivot_wider(
+    id_cols     = c(outcome, outcome_label),
+    names_from  = bandwidth,
+    values_from = est_fmt,
+    names_prefix = "BW "
+  ) %>%
+  dplyr::arrange(factor(outcome, levels = bw_outcomes)) %>%
+  dplyr::select(-outcome) %>%
+  dplyr::rename(Outcome = outcome_label)
+
+write.csv(apptable1,
+          file = file.path(data_dir, "table_s1_bw_wide.csv"),
+          row.names = FALSE)
+openxlsx::write.xlsx(apptable1,
+                     file = file.path(output_dir, "table_s1_bw_sensitivity.xlsx"),
+                     overwrite = TRUE)
+```
+
+```{r appfig-s3-bw-sensitivity, fig.width=11, fig.height=9, fig.cap="Appendix Figure S3: Bandwidth Sensitivity", cache=TRUE}
+
+bw_sensitivity_results <- read.csv(file.path(data_dir, "table_s1_bw_sensitivity.csv"))
+
+bw_sensitivity_results_plot <- bw_sensitivity_results %>%
+  mutate(
+    outcome_label_ordered = factor(outcome_label, levels = c(
+      "Number of laboratory tests",
+      "Number of radiology tests",
+      "Number of medications",
+      "Admission rate, %",
+      "CBC, %",
+      "Lactate, %",
+      "Blood culture, %",
+      "Urine test/urinalysis, %",
+      "CT scan, %",
+      "Any antibiotic, %",
+      "Piperacillin/tazobactam, cefepime, or vancomycin, %",
+      "Acetaminophen, %",
+      "Saline, %",
+      "Ondansetron, %",
+      "Prednisone, %",
+      "Mortality, %",
+      "ICU stay, %"
+    ))
+  )
+
+p_bw_sensitivity <- ggplot2::ggplot(
+  bw_sensitivity_results_plot,
+  ggplot2::aes(x = bandwidth, y = estimate)
+) +
+  ggplot2::geom_hline(yintercept = 0, linetype = "solid",
+                      colour = "grey40", linewidth = 0.4) +
+  ggplot2::geom_vline(xintercept = 0.51, linetype = "dashed",
+                      colour = "grey40", linewidth = 0.4) +
+  ggplot2::geom_errorbar(ggplot2::aes(ymin = ci_low, ymax = ci_high),
+                         width = 0.03, colour = "grey50", linewidth = 0.4) +
+  ggplot2::geom_point(colour = "#3182bd", size = 1.8) +
+  ggplot2::facet_wrap(~outcome_label_ordered, scales = "free_y", ncol = 4) +
+  ggplot2::scale_x_continuous(breaks = bw_grid,
+                              labels = as.character(bw_grid)) +
+  ggplot2::labs(x = "RD bandwidth (\u00B0F)", y = "RD coefficient (95% CI)") +
+  theme_science(base_size = 7) +
+  ggplot2::theme(
+    strip.text       = ggplot2::element_text(face = "bold", size = 7),
+    panel.grid.minor = ggplot2::element_blank(),
+    axis.text.x      = ggplot2::element_text(size = 6, angle = 45, hjust = 1),
+    axis.text.y      = ggplot2::element_text(size = 6)
+  )
+
+p_bw_sensitivity
+
+ggsave(file.path(output_dir, "fig_s3_bw_sensitivity.png"), p_bw_sensitivity,
+       width = 28, height = 22, units = "cm", dpi = 300)
+```
+
+```{r apptable-s1-display}
+
+apptable1 <- read.csv(file.path(data_dir, "table_s1_bw_wide.csv"))
+
+
+bw_col_names <- c("Outcome", paste0("BW = ", bw_grid, "\u00B0F"))
+# Mark main bandwidth
+bw_col_names[bw_col_names == "BW = 0.5\u00B0F"] <-
+  paste0("BW = 0.5\u00B0F\n(main)")
+
+kableExtra::kbl(
+  apptable1,
+  booktabs  = TRUE,
+  linesep   = "",
+  align     = c("l", rep("c", length(bw_grid))),
+  caption   = NULL,
+  col.names = bw_col_names
+) %>%
+  kableExtra::kable_styling(
+    latex_options = c("hold_position", "scale_down"),
+    full_width    = FALSE,
+    font_size     = 9
+  ) %>%
+  kableExtra::pack_rows("Laboratory tests",    1,  5) %>%
+  kableExtra::pack_rows("Radiology imaging",   6,  7) %>%
+  kableExtra::pack_rows("Medications",         8, 14) %>%
+  kableExtra::pack_rows("Hospital admission", 15, 15) %>%
+  kableExtra::pack_rows("Health outcomes",    16, 17) %>%
+  kableExtra::column_spec(
+    which(bw_col_names == "BW = 0.5\u00B0F\n"),
+    bold = TRUE
+  )
+```
+
+*Note: Each cell reports the regression discontinuity estimate (95% CI) in percentage points for binary outcomes and levels for count outcomes. Models include site, time, and demographic fixed effects. BW = bandwidth in degrees F. The main specification uses BW = 0.56°F.*
+
+
+---
+
+## Appendix Table S2: Alternative Covariates
+
+
+```{r apptable-s2-covariates-setup, eval = T, include = F}
+# Table S2: Covariate adjustment sensitivity analyses — ALL outcomes
+
+outcomes_app_s2 <- c(
+  # Labs
+  "count_L", "is_CBC", "is_Lactate", "is_Blood_Culture", "is_UA",
+  # Radiology
+  "count_R", "is_CT", "is_MRI", "is_CT_MRI",
+  # Medications (antibiotics first)
+  "count_M", "is_any_abx", "is_top3",
+  "is_acetaminophen", "is_sodium_chloride", "is_prednisone", "is_ondansetron",
+  # Admission
+  "admit",
+  # Health outcomes
+  "dead30", "icu_any_30")
+```
+```{r apptable-s2-covariates-run, eval = F, include = F}
+# Six specifications
+
+# 1. Empty: no covariates
+results_null_app_s2 <- run_outcome_batch(
+  df = df_pct,
+  outcomes = outcomes_app_s2,
+  cutoff = cutoff,
+  model = "NULL",
+  bw = bw,
+  covs_label = "null",
+  method = method
+)
+
+# 2. Site + time
+results_time_app_s2 <- run_outcome_batch(
+  df = df_pct,
+  outcomes = outcomes_app_s2,
+  cutoff = cutoff,
+  bw = bw,
+  model = "TIME",
+  covs_label = "sta3n_time",
+  method = method
+)
+
+# 3. Site + time + demographics
+results_demo_app_s2 <- run_outcome_batch(
+  df = df_pct,
+  outcomes = outcomes_app_s2,
+  cutoff = cutoff,
+  bw = bw,
+  model = "DEMO_TIME",
+  covs_label = "sta3n_time_demo",
+  method = method
+)
+```
+```{r, eval = F, include = F}
+# 4. Provider only
+results_provider_app_s2 <- run_outcome_batch(
+  df = df_pct,
+  outcomes = outcomes_app_s2,
+  cutoff = cutoff,
+  bw = bw,
+  model = "PROVIDER",
+  covs_label = "provider",
+  method = method
+)
+```
+```{r, eval = F, include = F}
+# 5. Site + time + provider
+results_time_provider_app_s2 <- run_outcome_batch(
+  df = df_pct,
+  outcomes = outcomes_app_s2,
+  cutoff = cutoff,
+  bw = bw,
+  model = "TIME_PROVIDER",
+  covs_label = "sta3n_time_provider",
+  method = method
+)
+```
+```{r, eval = F, include = F}
+# 6. Site + time + demographics + provider (main specification)
+results_demo_time_provider_app_s2 <- run_outcome_batch(
+  df = df_pct,
+  outcomes = outcomes_app_s2,
+  cutoff = cutoff,
+  bw = bw,
+  model = "DEMO_TIME_PROVIDER",
+  covs_label = "sta3n_time_demo_provider",
+  method = method
+)
+```
+
+```{r, eval = F}
+# Combine results for Appendix Exhibit 3 — all six specifications:
+results_app_s2 <- dplyr::bind_rows(
+  results_null_app_s2,
+  results_time_app_s2,
+  results_demo_app_s2,
+  results_provider_app_s2,
+  results_time_provider_app_s2,
+  results_demo_time_provider_app_s2
+)
+
+write.csv(results_app_s2, file = file.path(data_dir, "table_s2_results_raw.csv"), row.names = FALSE)
+
+```
+
+```{r}
+results_app_s2 <- read.csv(file.path(data_dir, "table_s2_results_raw.csv"))
+
+# Create comparison table — outcomes ordered consistently
+app_s2_table <- results_app_s2 %>%
+  dplyr::mutate(
+    outcome_label = ifelse(outcome %in% names(label_map_defaults),
+                           unlist(label_map_defaults[outcome]),
+                           outcome),
+    est_ci = sprintf("%.3f (%.3f, %.3f)", estimate, ci_low, ci_high),
+    outcome = factor(outcome, levels = outcomes_app_s2)
+  ) %>%
+  dplyr::arrange(outcome) %>%
+  dplyr::select(Outcome = outcome_label, Specification = covs, `Estimate (95% C.I.)` = est_ci) %>%
+  tidyr::pivot_wider(names_from = Specification, values_from = `Estimate (95% C.I.)`)
+
+#write.csv(app_s2_table, file = file.path(data_dir, "table_S2_covariate_sensitivity.csv"), row.names = FALSE)
+xlsx::write.xlsx(app_s2_table, file = file.path(output_dir, "table_s2_covariate_sensitivity.xlsx"))
+
+```
+
+```{r apptable-s2-display}
+kableExtra::kbl(
+  app_s2_table,
+  booktabs  = TRUE,
+  linesep   = "",
+  align     = c("l", "c", "c", "c", "c", "c", "c"),
+  caption   = NULL,
+  col.names = c("Outcome",
+                "Empty",
+                "Site and time",
+                "Site, time, and demographics",
+                "Provider-only",
+                "Site, time, and provider",
+                "Site, time, demographics, and provider")
+) %>%
+  kableExtra::kable_styling(
+    latex_options = c("hold_position"),
+    full_width    = FALSE,
+    font_size     = 10
+  )
+```
+
+---
+
+## Appendix Table S3: Collapsed-Data Robustness Check (Discrete Running Variable)
+
+```{r collapsed-robustness-run, cache=TRUE}
+# Per Cattaneo, Idrobo, and Titiunik (2024, §4.3): when the running variable is
+# discrete, local polynomial methods behave as if the effective N equals the number
+# of unique support points (mass points).  Temperature is recorded to 0.1°F, giving
+# ~40 unique values below 101°F and ~41 at or above within the main bandwidth window.
+# This check collapses df_pct to one row per unique temperature value, then re-runs
+# rdrobust on the collapsed dataset (~81 rows).  Estimates very close to the raw-data
+# NULL-model results confirm that mass-point concentration is not driving the findings.
+
+collapsed_outcomes <- c(
+  "count_L", "is_CBC", "is_Lactate", "is_Blood_Culture", "is_UA",
+  "count_R", "is_CT", "is_MRI", "is_CT_MRI",
+  "count_M", "is_any_abx", "is_top3",
+  "is_acetaminophen", "is_sodium_chloride", "is_prednisone", "is_ondansetron",
+  "admit", "dead30", "icu_any_30"
+)
+
+# Step 1: Collapse df_pct to one row per unique temperature value
+df_collapsed <- df_pct %>%
+  dplyr::group_by(TEMPERATURE) %>%
+  dplyr::summarize(
+    dplyr::across(dplyr::all_of(collapsed_outcomes),
+                  ~mean(.x, na.rm = TRUE)),
+    n_obs = dplyr::n(),
+    .groups = "drop"
+  )
+
+cat(sprintf("Collapsed dataset: %d rows (%d below cutoff, %d at or above)\n",
+            nrow(df_collapsed),
+            sum(df_collapsed$TEMPERATURE <  cutoff),
+            sum(df_collapsed$TEMPERATURE >= cutoff)))
+
+# Step 2: Run rdrobust on collapsed data for each outcome
+# Two variants: (a) fixed h = bw to match main spec 
+run_collapsed_rd <- function(outcome, h_val = NULL) {
+  y <- df_collapsed[[outcome]]
+  x <- df_collapsed$TEMPERATURE
+  fit <- tryCatch(
+    rdrobust::rdrobust(
+      y          = y,
+      x          = x,
+      c          = cutoff,
+      h          = if (is.null(h_val)) NULL else c(h_val, h_val),
+      p          = 1,
+      kernel     = "triangular",
+      masspoints = "off",
+      vce        = "hc1",
+    ),
+    error = function(e) NULL
+  )
+  if (is.null(fit)) {
+    return(tibble::tibble(outcome = outcome, bandwidth = NA_real_,
+                          estimate = NA_real_, se = NA_real_,
+                          ci_low = NA_real_, ci_high = NA_real_,
+                          p_value = NA_real_))
+  }
+  tibble::tibble(
+    outcome   = outcome,
+    bandwidth = as.numeric(fit$bws["h", "left"]),
+    estimate  = as.numeric(fit$coef[1]),
+    se        = as.numeric(fit$se[1]),
+    ci_low    = as.numeric(fit$ci[1, 1]),
+    ci_high   = as.numeric(fit$ci[1, 2]),
+    p_value   = round(2 * (1 - pnorm(abs(as.numeric(fit$coef[1]) /
+                                           as.numeric(fit$se[1])))), 4)
+  )
+}
+
+results_collapsed_fixed <- purrr::map_dfr(collapsed_outcomes,
+                                           ~run_collapsed_rd(.x, h_val = bw))
+
+write.csv(results_collapsed_fixed,
+          file = file.path(data_dir, "results_collapsed_rd_fixed.csv"),
+          row.names = FALSE)
+```
+
+```{r collapsed-robustness-table}
+# Pull the NULL-model raw-data estimates from Appendix Table S2 for side-by-side comparison
+results_raw_null <- results_app_s2 %>%
+  dplyr::filter(covs == "null") %>%
+  dplyr::select(outcome, estimate_raw = estimate,
+                ci_low_raw = ci_low, ci_high_raw = ci_high)
+
+app_s3_table <- results_raw_null %>%
+  dplyr::left_join(
+    results_collapsed_fixed %>%
+      dplyr::select(outcome,
+                    estimate_coll_fixed = estimate,
+                    ci_low_coll_fixed   = ci_low,
+                    ci_high_coll_fixed  = ci_high),
+    by = "outcome"
+  ) %>%
+  dplyr::left_join(
+    results_collapsed_auto %>%
+      dplyr::select(outcome,
+                    bw_auto            = bandwidth,
+                    estimate_coll_auto = estimate,
+                    ci_low_coll_auto   = ci_low,
+                    ci_high_coll_auto  = ci_high),
+    by = "outcome"
+  ) %>%
+  dplyr::mutate(
+    outcome_label    = ifelse(outcome %in% names(label_map_defaults),
+                              unlist(label_map_defaults[outcome]), outcome),
+    raw_null_fmt     = sprintf("%.3f (%.3f, %.3f)",
+                               estimate_raw, ci_low_raw, ci_high_raw),
+    coll_fixed_fmt   = sprintf("%.3f (%.3f, %.3f)",
+                               estimate_coll_fixed,
+                               ci_low_coll_fixed, ci_high_coll_fixed),
+    outcome          = factor(outcome, levels = outcomes_app_s2)
+  ) %>%
+  dplyr::arrange(outcome) %>%
+  dplyr::transmute(
+    Outcome                                  = outcome_label,
+    `Raw data \n(no covariates)` = raw_null_fmt,
+    `Collapsed data`            = coll_fixed_fmt,
+  )
+
+write.csv(app_s3_table,
+          file = file.path(data_dir, "table_s3_collapsed_robustness.csv"),
+          row.names = FALSE)
+
+kableExtra::kbl(
+  app_s3_table,
+  booktabs = TRUE,
+  linesep  = "",
+  align    = c("l", "c", "c"),
+  caption  = NULL
+) %>%
+  kableExtra::kable_styling(
+    latex_options = c("hold_position", "scale_down"),
+    full_width    = FALSE,
+    font_size     = 9
+  ) %>%
+  kableExtra::pack_rows("Laboratory tests",    1,  5) %>%
+  kableExtra::pack_rows("Radiology imaging",   6,  9) %>%
+  kableExtra::pack_rows("Medications",        10, 15) %>%
+  kableExtra::pack_rows("Hospital admission", 16, 16) %>%
+  kableExtra::pack_rows("Health outcomes",    17, 18)
+```
+
+*Note: Each cell reports the RD estimate (95% CI) in percentage points for binary outcomes and levels for count outcomes. The raw-data null model uses all N ≈ 19.7M observations without covariates. Collapsed-data models reduce each unique temperature value (0.1°F increments) to a single observation by averaging outcomes across all visits at that temperature, yielding approximately 81 effective observations (~40 below, ~41 at or above 101°F). Covariates cannot be constructed at the temperature level after collapsing, so all collapsed-data models are unadjusted. Very similar estimates across all three columns confirm that the local polynomial fit is not distorted by mass-point concentration. See Cattaneo, Idrobo, and Titiunik (2024, Section 4.3).*
+
